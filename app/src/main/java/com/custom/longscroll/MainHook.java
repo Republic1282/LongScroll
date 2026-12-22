@@ -1,38 +1,26 @@
 package com.custom.longscroll;
 
 import android.view.ViewConfiguration;
-import android.widget.OverScroller;
 import de.robv.android.xposed.IXposedHookLoadPackage;
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XC_MethodReplacement;
-import de.robv.android.xposed.XposedHelpers;
-import de.robv.android.xposed.callbacks.XC_LoadPackage;
+import java.lang.reflect.Method;
 
 public class MainHook implements IXposedHookLoadPackage {
     private static final float CUSTOM_FRICTION = 0.0045f;
 
     @Override
-    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
+    public void handleLoadPackage(LoadPackageParam lpparam) {
         try {
-            XposedHelpers.findAndHookMethod(
-                ViewConfiguration.class,
-                "getScrollFriction",
-                XC_MethodReplacement.returnConstant(CUSTOM_FRICTION)
-            );
-        } catch (Throwable ignored) {}
+            Class<?> xposedHelpers = Class.forName("de.robv.android.xposed.XposedHelpers", false, lpparam.classLoader);
+            Class<?> xcMethodReplacement = Class.forName("de.robv.android.xposed.XC_MethodReplacement", false, lpparam.classLoader);
 
-        try {
-            XposedHelpers.findAndHookMethod(
-                OverScroller.class,
-                "setFriction",
-                float.class,
-                new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        param.args[0] = CUSTOM_FRICTION;
-                    }
-                }
+            Method returnConstant = xcMethodReplacement.getMethod("returnConstant", Object.class);
+            Object replacement = returnConstant.invoke(null, CUSTOM_FRICTION);
+
+            Method findAndHook = xposedHelpers.getMethod(
+                "findAndHookMethod",
+                Class.class, String.class, Object[].class
             );
+            findAndHook.invoke(null, ViewConfiguration.class, "getScrollFriction", new Object[]{replacement});
         } catch (Throwable ignored) {}
     }
 }
