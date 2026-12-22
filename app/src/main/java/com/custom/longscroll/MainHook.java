@@ -6,43 +6,46 @@ import android.view.animation.Interpolator;
 import android.widget.OverScroller;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
-import java.lang.reflect.Method;
+import de.robv.android.xposed.XC_MethodReplacement;
+import de.robv.android.xposed.XposedBridge;
+import de.robv.android.xposed.XposedHelpers;
+import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public class MainHook implements IXposedHookLoadPackage {
-    private static final float CUSTOM_FRICTION = 0.0035f;
+    // 0.015f - стандарт Android.
+    // 0.0025f - очень длинный, плавный выкат (сразу будет заметна разница).
+    private static final float CUSTOM_FRICTION = 0.0025f;
 
     @Override
-    public void handleLoadPackage(LoadPackageParam lpparam) {
+    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
+        XposedBridge.log("LongScroll: загружен в " + lpparam.packageName);
+
         try {
-            ClassLoader xposedLoader = MainHook.class.getClassLoader();
-            Class<?> xposedHelpers = Class.forName("de.robv.android.xposed.XposedHelpers", false, xposedLoader);
-
-            Method findAndHookMethod = xposedHelpers.getMethod(
-                "findAndHookMethod",
-                Class.class, String.class, Object[].class
+            // 1. Подменяем ViewConfiguration.getScrollFriction()
+            XposedHelpers.findAndHookMethod(
+                ViewConfiguration.class,
+                "getScrollFriction",
+                XC_MethodReplacement.returnConstant(CUSTOM_FRICTION)
             );
-            Method findAndHookConstructor = xposedHelpers.getMethod(
-                "findAndHookConstructor",
-                Class.class, Object[].class
+        } catch (Throwable t) {
+            XposedBridge.log("LongScroll error (ViewConfiguration): " + t.getMessage());
+        }
+
+        try {
+            // 2. Хук на OverScroller.setFriction(float) и конструкторы
+            XposedHelpers.findAndHookMethod(
+                OverScroller.class,
+                "setFriction",
+                float.class,
+                new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        param.args[0] = CUSTOM_FRICTION;
+                    }
+                }
             );
 
-            XC_MethodHook frictionHook = new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    param.setResult(CUSTOM_FRICTION);
-                }
-            };
-            findAndHookMethod.invoke(null, ViewConfiguration.class, "getScrollFriction", new Object[]{frictionHook});
-
-            XC_MethodHook setFrictionHook = new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    param.args[0] = CUSTOM_FRICTION;
-                }
-            };
-            findAndHookMethod.invoke(null, OverScroller.class, "setFriction", new Object[]{float.class, setFrictionHook});
-
-            XC_MethodHook afterInitHook = new XC_MethodHook() {
+            XC_MethodHook initHook = new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     try {
@@ -50,22 +53,31 @@ public class MainHook implements IXposedHookLoadPackage {
                     } catch (Throwable ignored) {}
                 }
             };
-            findAndHookConstructor.invoke(null, OverScroller.class, new Object[]{Context.class, afterInitHook});
-            findAndHookConstructor.invoke(null, OverScroller.class, new Object[]{Context.class, Interpolator.class, afterInitHook});
-
-            try {
-                Class<?> oplusScroller = Class.forName("android.widget.OplusOverScroller", false, lpparam.classLoader);
-                findAndHookMethod.invoke(null, oplusScroller, "setFriction", new Object[]{float.class, setFrictionHook});
-                findAndHookConstructor.invoke(null, oplusScroller, new Object[]{Context.class, afterInitHook});
-                findAndHookConstructor.invoke(null, oplusScroller, new Object[]{Context.class, Interpolator.class, afterInitHook});
-            } catch (Throwable ignored) {}
-
+            XposedHelpers.findAndHookConstructor(OverScroller.class, Context.class, initHook);
+            XposedHelpers.findAndHookConstructor(OverScroller.class, Context.class, Interpolator.class, initHook);
         } catch (Throwable t) {
-            try {
-                Class<?> xposedBridge = Class.forName("de.robv.android.xposed.XposedBridge", false, MainHook.class.getClassLoader());
-                Method log = xposedBridge.getMethod("log", Throwable.class);
-                log.invoke(null, t);
-            } catch (Throwable ignored) {}
+            XposedBridge.log("LongScroll error (OverScroller): " + t.getMessage());
+        }
+
+        try {
+            // 3. Хук на фирменный скроллер OnePlus / ColorOS (OplusOverScroller)
+            Class<?> oplusScroller = XposedHelpers.findClassIfExists("android.widget.OplusOverScroller", lpparam.classLoader);
+            if (oplusScroller != null) {
+                XposedBridge.log("LongScroll: найден OplusOverScroller в " + lpparam.packageName);
+                XposedHelpers.findAndHookMethod(
+                    oplusScroller,
+                    "setFriction",
+                    float.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            param.args[0] = CUSTOM_FRICTION;
+                        }
+                    }
+                );
+            }
+        } catch (Throwable t) {
+            XposedBridge.log("LongScroll error (OplusOverScroller): " + t.getMessage());
         }
     }
 }
