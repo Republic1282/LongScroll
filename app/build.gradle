@@ -19,3 +19,7 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 }
+
+dependencies {
+    compileOnly 'com.github.rovo89:XposedBridgeApi:82'
+}
