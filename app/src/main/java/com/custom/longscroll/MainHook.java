@@ -16,13 +16,12 @@ import java.util.HashSet;
 import java.util.Set;
 
 public class MainHook implements IXposedHookLoadPackage {
-    // Низкое трение (0.0022f), чтобы даже при медленной скорости список долго тянулся
-    private static final float CUSTOM_FRICTION = 0.0022f;
+    // Низкое трение (0.0020f): обеспечивает долгий, равномерный и неспешный выкат до конца
+    private static final float CUSTOM_FRICTION = 0.0020f;
 
-    // Множитель скорости 0.70f (снижает скорость на 30%, делая прокрутку неспешной и плавной)
-    private static final float SLOW_SPEED_MULTIPLIER = 0.70f;
-    // Мягкий потолок скорости, чтобы при резком свайпе список не срывался в быстрый полёт
-    private static final float MAX_VELOCITY_CAP = 4200f;
+    // Мягкий потолок скорости (5000f): ограничивает только слишком быстрые рывки,
+    // не искажая обычные и медленные свайпы
+    private static final float MAX_VELOCITY_CAP = 5000f;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -61,8 +60,9 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookConstructor(OverScroller.class, Context.class, Interpolator.class, initHook);
         } catch (Throwable ignored) {}
 
-        // 3. Замедляем скорость свайпа (0.70x) и ограничиваем пик (4200f) для спокойного, читаемого скролла
-        XC_MethodHook slowVelocityHook = new XC_MethodHook() {
+        // 3. Бесшовный ограничитель пика: не трогает обычные свайпы (1:1 с пальцем — без рывков!),
+        // а только срезает избыточную скорость при резком взмахе
+        XC_MethodHook smoothCapHook = new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
                 Object res = param.getResult();
@@ -74,25 +74,27 @@ public class MainHook implements IXposedHookLoadPackage {
 
                 float rawVel = (Float) res;
                 float absVel = Math.abs(rawVel);
-                if (absVel < 250f) return;
+
+                // Обычные и спокойные свайпы оставляем строго 1:1 с пальцем — это убирает рывок при отрыве
+                if (absVel <= 3500f) return;
 
                 float sign = Math.signum(rawVel);
-                float slowedVel = absVel * SLOW_SPEED_MULTIPLIER;
-
-                if (slowedVel > MAX_VELOCITY_CAP) {
-                    slowedVel = MAX_VELOCITY_CAP;
+                // Мягкое сжатие только выше 3500 px/s
+                float cappedVel = 3500f + (float) (Math.sqrt(absVel - 3500f) * 22.0);
+                if (cappedVel > MAX_VELOCITY_CAP) {
+                    cappedVel = MAX_VELOCITY_CAP;
                 }
 
-                param.setResult(sign * slowedVel);
+                param.setResult(sign * cappedVel);
             }
         };
 
         try {
-            XposedBridge.hookAllMethods(VelocityTracker.class, "nativeGetVelocity", slowVelocityHook);
-            XposedBridge.hookAllMethods(VelocityTracker.class, "getYVelocity", slowVelocityHook);
+            XposedBridge.hookAllMethods(VelocityTracker.class, "nativeGetVelocity", smoothCapHook);
+            XposedBridge.hookAllMethods(VelocityTracker.class, "getYVelocity", smoothCapHook);
         } catch (Throwable ignored) {}
 
-        // 4. Ослабляем торможение в скроллерах OnePlus (без изменения mFinal, чтобы не было «качелей»)
+        // 4. Ослабляем вязкое торможение в фирменных скроллерах OnePlus (без «качелей» и рывков)
         String[] scrollerClasses = {
             "android.widget.SpringOverScroller",
             "android.widget.OplusOverScroller",
@@ -149,17 +151,17 @@ public class MainHook implements IXposedHookLoadPackage {
 
                     if (type == float.class) {
                         float val = f.getFloat(obj);
-                        if (name.contains("friction") && val > 0.0022f) {
+                        if (name.contains("friction") && val > 0.0020f) {
                             f.setFloat(obj, CUSTOM_FRICTION);
                         } else if (name.contains("damp") && val > 0.1f) {
-                            f.setFloat(obj, val * 0.50f);
+                            f.setFloat(obj, val * 0.52f);
                         }
                     } else if (type == double.class) {
                         double val = f.getDouble(obj);
                         if (name.contains("friction") && val > 0.01) {
-                            f.setDouble(obj, val * 0.40);
+                            f.setDouble(obj, val * 0.42);
                         } else if (name.contains("damp") && val > 0.1) {
-                            f.setDouble(obj, val * 0.50);
+                            f.setDouble(obj, val * 0.52);
                         }
                     } else if (!type.isPrimitive() && !type.getName().startsWith("android.content")
                             && !type.getName().startsWith("android.view")) {
