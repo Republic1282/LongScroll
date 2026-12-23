@@ -10,22 +10,18 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public class MainHook implements IXposedHookLoadPackage {
-    // 0.015f - стандарт; 0.0040f - ровный длинный выкат для Nova Launcher
-    private static final float CUSTOM_FRICTION = 0.0040f;
-
-    // Минимальный порог скорости (600 px/s): отсекает только случайные микродвижения,
-    // но подхватывает все обычные свайпы
-    private static final float MIN_FLING_THRESHOLD = 600f;
-    // Базовый множитель для обычных свайпов (сразу убирает вязкость OnePlus)
-    private static final float BASE_BOOST = 1.45f;
-    // Максимальный множитель для сильных свайпов (меньше прежних 2.2f, чтобы не было рывка)
-    private static final float MAX_BOOST = 1.80f;
+    // Низкое трение как на чистом AOSP / Zenfone 9
+    private static final float CUSTOM_FRICTION = 0.0032f;
+    // Умеренная прибавка скорости (без рывка на старте)
+    private static final float VELOCITY_BOOST = 1.35f;
+    // Растяжение времени анимации скролла (убирает резкое торможение OnePlus в конце)
+    private static final float DURATION_STRETCH = 1.75f;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
-        XposedBridge.log("LongScroll v3: активен в " + lpparam.packageName);
+        XposedBridge.log("LongScroll v4 (Zenfone physics): " + lpparam.packageName);
 
-        // 1. Трение для классических списков (Nova Launcher и др.)
+        // 1. Понижаем базовое трение
         try {
             XposedHelpers.findAndHookMethod(
                 ViewConfiguration.class,
@@ -34,44 +30,51 @@ public class MainHook implements IXposedHookLoadPackage {
             );
         } catch (Throwable ignored) {}
 
-        // Для Nova Launcher оставляем только трение, чтобы не было двойного ускорения
         if ("com.teslacoilsw.launcher".equals(lpparam.packageName)) {
             return;
         }
 
-        // 2. Плавный перехват скорости (компенсация торможения OxygenOS без резкого скачка)
+        // 2. Мягкое увеличение скорости без резкого рывка
         XC_MethodHook velocityHook = new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
                 Object res = param.getResult();
                 if (!(res instanceof Float)) return;
-
                 if (param.args != null && param.args.length == 3 && param.args[1] instanceof Integer) {
-                    int axis = (Integer) param.args[1];
-                    if (axis != 1) return; // Только вертикальный скролл
+                    if ((Integer) param.args[1] != 1) return;
                 }
-
-                float velocity = (Float) res;
-                float absVel = Math.abs(velocity);
-
-                if (absVel <= MIN_FLING_THRESHOLD) {
-                    return;
+                float vel = (Float) res;
+                if (Math.abs(vel) > 500f) {
+                    param.setResult(vel * VELOCITY_BOOST);
                 }
-
-                // Плавный переход от BASE_BOOST (1.45) до MAX_BOOST (1.80)
-                float ratio = Math.min((absVel - MIN_FLING_THRESHOLD) / 4000f, 1.0f);
-                float smoothMultiplier = BASE_BOOST + (MAX_BOOST - BASE_BOOST) * ratio;
-
-                param.setResult(velocity * smoothMultiplier);
             }
         };
 
         try {
             XposedBridge.hookAllMethods(VelocityTracker.class, "nativeGetVelocity", velocityHook);
+            XposedBridge.hookAllMethods(VelocityTracker.class, "getYVelocity", velocityHook);
         } catch (Throwable ignored) {}
 
+        // 3. Растягиваем длительность затухания в OverScroller / SplineOverScroller,
+        // чтобы убрать фирменное «вязкое» торможение OxygenOS в конце прокрутки
         try {
-            XposedBridge.hookAllMethods(VelocityTracker.class, "getYVelocity", velocityHook);
+            Class<?> splineScroller = XposedHelpers.findClassIfExists(
+                "android.widget.OverScroller$SplineOverScroller",
+                lpparam.classLoader
+            );
+            if (splineScroller != null) {
+                XposedBridge.hookAllMethods(splineScroller, "fling", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            int duration = XposedHelpers.getIntField(param.thisObject, "mDuration");
+                            if (duration > 0) {
+                                XposedHelpers.setIntField(param.thisObject, "mDuration", (int) (duration * DURATION_STRETCH));
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            }
         } catch (Throwable ignored) {}
     }
 }
