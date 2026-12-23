@@ -16,18 +16,17 @@ import java.util.HashSet;
 import java.util.Set;
 
 public class MainHook implements IXposedHookLoadPackage {
-    // 0.0024f — золотая середина: тянется долго (не обрывается как 0.0038f),
-    // но не летит слишком быстро (как 0.0016f)
-    private static final float CUSTOM_FRICTION = 0.0024f;
+    // Низкое трение (0.0022f), чтобы даже при медленной скорости список долго тянулся
+    private static final float CUSTOM_FRICTION = 0.0022f;
 
-    // Порог начала инерции (пикс/сек)
-    private static final float MIN_VELOCITY = 300f;
-    // Нормальный потолок для QHD+ 120 Гц экрана OnePlus 12 (чтобы свайпы не «обрезались»)
-    private static final float MAX_VELOCITY_CAP = 12000f;
+    // Множитель скорости 0.70f (снижает скорость на 30%, делая прокрутку неспешной и плавной)
+    private static final float SLOW_SPEED_MULTIPLIER = 0.70f;
+    // Мягкий потолок скорости, чтобы при резком свайпе список не срывался в быстрый полёт
+    private static final float MAX_VELOCITY_CAP = 4200f;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
-        // 1. Низкое трение в ViewConfiguration (Nova Launcher, Kate Mobile и классические списки)
+        // 1. Понижаем трение в ViewConfiguration (Nova Launcher, Kate Mobile и классические списки)
         try {
             XposedHelpers.findAndHookMethod(
                 ViewConfiguration.class,
@@ -36,7 +35,7 @@ public class MainHook implements IXposedHookLoadPackage {
             );
         } catch (Throwable ignored) {}
 
-        // 2. Устанавливаем тягучее трение 0.0024f в стандартный OverScroller
+        // 2. Устанавливаем низкое трение в стандартный OverScroller
         try {
             XposedHelpers.findAndHookMethod(
                 OverScroller.class,
@@ -62,8 +61,8 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookConstructor(OverScroller.class, Context.class, Interpolator.class, initHook);
         } catch (Throwable ignored) {}
 
-        // 3. Мягкая поддержка скорости (убирает обрывистость, но без «качелей» и без резкого рывка)
-        XC_MethodHook velocityHook = new XC_MethodHook() {
+        // 3. Замедляем скорость свайпа (0.70x) и ограничиваем пик (4200f) для спокойного, читаемого скролла
+        XC_MethodHook slowVelocityHook = new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
                 Object res = param.getResult();
@@ -75,34 +74,25 @@ public class MainHook implements IXposedHookLoadPackage {
 
                 float rawVel = (Float) res;
                 float absVel = Math.abs(rawVel);
-                if (absVel < MIN_VELOCITY) return;
+                if (absVel < 250f) return;
 
                 float sign = Math.signum(rawVel);
-                float adjustedVel;
+                float slowedVel = absVel * SLOW_SPEED_MULTIPLIER;
 
-                if (absVel <= 6500f) {
-                    // Обычные и средние свайпы: добавляем +28% плавной инерции, чтобы движение не обрывалось
-                    adjustedVel = absVel * 1.28f;
-                } else {
-                    // Очень резкие рывки: мягко сглаживаем пик, чтобы не было «выстрела»
-                    float excess = absVel - 6500f;
-                    adjustedVel = 8320f + (float) (Math.sqrt(excess) * 45.0);
+                if (slowedVel > MAX_VELOCITY_CAP) {
+                    slowedVel = MAX_VELOCITY_CAP;
                 }
 
-                if (adjustedVel > MAX_VELOCITY_CAP) {
-                    adjustedVel = MAX_VELOCITY_CAP;
-                }
-
-                param.setResult(sign * adjustedVel);
+                param.setResult(sign * slowedVel);
             }
         };
 
         try {
-            XposedBridge.hookAllMethods(VelocityTracker.class, "nativeGetVelocity", velocityHook);
-            XposedBridge.hookAllMethods(VelocityTracker.class, "getYVelocity", velocityHook);
+            XposedBridge.hookAllMethods(VelocityTracker.class, "nativeGetVelocity", slowVelocityHook);
+            XposedBridge.hookAllMethods(VelocityTracker.class, "getYVelocity", slowVelocityHook);
         } catch (Throwable ignored) {}
 
-        // 4. Возвращаем снижение вязкости для скроллеров OnePlus (БЕЗ изменения mFinal, чтобы не было «качелей»)
+        // 4. Ослабляем торможение в скроллерах OnePlus (без изменения mFinal, чтобы не было «качелей»)
         String[] scrollerClasses = {
             "android.widget.SpringOverScroller",
             "android.widget.OplusOverScroller",
@@ -159,18 +149,17 @@ public class MainHook implements IXposedHookLoadPackage {
 
                     if (type == float.class) {
                         float val = f.getFloat(obj);
-                        if (name.contains("friction") && val > 0.0025f) {
+                        if (name.contains("friction") && val > 0.0022f) {
                             f.setFloat(obj, CUSTOM_FRICTION);
                         } else if (name.contains("damp") && val > 0.1f) {
-                            // Умеренно ослабляем демпфирование (на 45%), чтобы не было ни обрыва, ни «качелей»
-                            f.setFloat(obj, val * 0.55f);
+                            f.setFloat(obj, val * 0.50f);
                         }
                     } else if (type == double.class) {
                         double val = f.getDouble(obj);
                         if (name.contains("friction") && val > 0.01) {
-                            f.setDouble(obj, val * 0.45);
+                            f.setDouble(obj, val * 0.40);
                         } else if (name.contains("damp") && val > 0.1) {
-                            f.setDouble(obj, val * 0.55);
+                            f.setDouble(obj, val * 0.50);
                         }
                     } else if (!type.isPrimitive() && !type.getName().startsWith("android.content")
                             && !type.getName().startsWith("android.view")) {
