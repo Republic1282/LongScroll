@@ -20,18 +20,22 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final float ZENFONE_FRICTION = 0.0009f;
     private static final int MAX_VELOCITY_THRESHOLD = 6500;
 
-    // Флаг: палец только что оторвался от экрана (ACTION_UP), рывков при ведении пальцем не будет
     private static boolean isFingerReleased = false;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
-        if (lpparam.packageName.contains("camera") || lpparam.packageName.contains("agc")) {
+        String pkg = lpparam.packageName;
+
+        // Защита от запуска в камерах
+        if (pkg.contains("camera") || pkg.contains("agc")) {
             return;
         }
 
-        XposedBridge.log("LongScroll v23: активен в " + lpparam.packageName);
+        XposedBridge.log("LongScroll v24: активен в " + pkg);
 
-        // 1. Базовое трение и потолок скорости в ViewConfiguration
+        // =========================================================================
+        // 1. БАЗОВЫЙ СЛОЙ (из v22 — уже идеально работает в Telegram, WB, Ozon, Nova)
+        // =========================================================================
         try {
             XposedHelpers.findAndHookMethod(
                 ViewConfiguration.class,
@@ -45,81 +49,6 @@ public class MainHook implements IXposedHookLoadPackage {
             );
         } catch (Throwable ignored) {}
 
-        // 2. Прямой хук для Kate Mobile (и всех приложений на базе ListView / AbsListView)
-        try {
-            XposedHelpers.findAndHookMethod(
-                AbsListView.class,
-                "setFriction",
-                float.class,
-                new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        param.args[0] = ZENFONE_FRICTION;
-                    }
-                }
-            );
-            XposedBridge.hookAllConstructors(AbsListView.class, new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    try {
-                        ((AbsListView) param.thisObject).setFriction(ZENFONE_FRICTION);
-                    } catch (Throwable ignored) {}
-                }
-            });
-        } catch (Throwable ignored) {}
-
-        // 3. Отслеживаем момент отрыва пальца (ACTION_UP) для Google Play и зашифрованных RecyclerView
-        try {
-            XposedHelpers.findAndHookMethod(
-                ViewGroup.class,
-                "dispatchTouchEvent",
-                MotionEvent.class,
-                new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        MotionEvent ev = (MotionEvent) param.args[0];
-                        if (ev != null) {
-                            int action = ev.getActionMasked();
-                            isFingerReleased = (action == MotionEvent.ACTION_UP);
-                        }
-                    }
-                }
-            );
-        } catch (Throwable ignored) {}
-
-        // 4. Усиливаем инерцию в VelocityTracker СТРОГО в момент отрыва пальца (ACTION_UP)
-        // Это даёт длинный выкат в Google Play и любых обфусцированных приложениях БЕЗ рывков!
-        XC_MethodHook releaseVelocityHook = new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                if (!isFingerReleased) return; // Пока палец на экране — не трогаем вообще!
-
-                Object res = param.getResult();
-                if (!(res instanceof Float)) return;
-
-                if (param.args != null && param.args.length == 3 && param.args[1] instanceof Integer) {
-                    if ((Integer) param.args[1] != 1) return; // Только ось Y
-                }
-
-                float vel = (Float) res;
-                float absVel = Math.abs(vel);
-                if (absVel > 600f) {
-                    // Мягкое продление выката для RecyclerView (Google Play и др.)
-                    float boosted = vel * 1.45f;
-                    if (Math.abs(boosted) > 9500f) {
-                        boosted = Math.signum(vel) * 9500f;
-                    }
-                    param.setResult(boosted);
-                }
-            }
-        };
-
-        try {
-            XposedBridge.hookAllMethods(VelocityTracker.class, "nativeGetVelocity", releaseVelocityHook);
-            XposedBridge.hookAllMethods(VelocityTracker.class, "getYVelocity", releaseVelocityHook);
-        } catch (Throwable ignored) {}
-
-        // 5. Стандартный OverScroller и SplineOverScroller (Nova Launcher, WB, Ozon)
         hookScrollerClass(OverScroller.class, 3);
         try {
             Class<?> splineClass = XposedHelpers.findClassIfExists(
@@ -131,24 +60,111 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         } catch (Throwable ignored) {}
 
-        // 6. Собственный скроллер Telegram (org.telegram.ui.Components.Scroller)
-        try {
-            Class<?> tgScroller = XposedHelpers.findClassIfExists(
-                "org.telegram.ui.Components.Scroller",
-                lpparam.classLoader
-            );
-            if (tgScroller != null) {
-                hookScrollerClass(tgScroller, 3);
-                XposedBridge.hookAllConstructors(tgScroller, new XC_MethodHook() {
+        // Собственный скроллер Telegram (не трогаем, работает отлично)
+        if (pkg.contains("telegram") || pkg.contains("ayugram") || pkg.contains("nekogram")) {
+            try {
+                Class<?> tgScroller = XposedHelpers.findClassIfExists(
+                    "org.telegram.ui.Components.Scroller",
+                    lpparam.classLoader
+                );
+                if (tgScroller != null) {
+                    hookScrollerClass(tgScroller, 3);
+                    XposedBridge.hookAllConstructors(tgScroller, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            lowerFrictionField(param.thisObject);
+                        }
+                    });
+                }
+            } catch (Throwable ignored) {}
+            return; // Выходим, чтобы не задеть Telegram лишними хуками
+        }
+
+        // Определяем уже идеально настроенные приложения и выходим после базового слоя
+        boolean isAlreadyWorking = pkg.equals("com.teslacoilsw.launcher") // Nova Launcher
+                || pkg.contains("wildberries")                            // WB
+                || pkg.contains("ozon");                                  // Ozon
+
+        if (isAlreadyWorking) {
+            return;
+        }
+
+        // =========================================================================
+        // 2. ВЫБОРОЧНО ДЛЯ KATE MOBILE / KATE FLITE (хук на ListView / AbsListView)
+        // =========================================================================
+        if (pkg.contains("kate")) {
+            try {
+                XposedHelpers.findAndHookMethod(
+                    AbsListView.class,
+                    "setFriction",
+                    float.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            param.args[0] = ZENFONE_FRICTION;
+                        }
+                    }
+                );
+                XposedBridge.hookAllConstructors(AbsListView.class, new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        lowerFrictionField(param.thisObject);
+                        try {
+                            ((AbsListView) param.thisObject).setFriction(ZENFONE_FRICTION);
+                        } catch (Throwable ignored) {}
                     }
                 });
-            }
+            } catch (Throwable ignored) {}
+            return;
+        }
+
+        // =========================================================================
+        // 3. ВЫБОРОЧНО ДЛЯ GOOGLE PLAY И ОСТАЛЬНЫХ ПРИЛОЖЕНИЙ (ACTION_UP boost)
+        // =========================================================================
+        try {
+            XposedHelpers.findAndHookMethod(
+                ViewGroup.class,
+                "dispatchTouchEvent",
+                MotionEvent.class,
+                new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        MotionEvent ev = (MotionEvent) param.args[0];
+                        if (ev != null) {
+                            isFingerReleased = (ev.getActionMasked() == MotionEvent.ACTION_UP);
+                        }
+                    }
+                }
+            );
+
+            XC_MethodHook releaseVelocityHook = new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (!isFingerReleased) return;
+
+                    Object res = param.getResult();
+                    if (!(res instanceof Float)) return;
+
+                    if (param.args != null && param.args.length == 3 && param.args[1] instanceof Integer) {
+                        if ((Integer) param.args[1] != 1) return;
+                    }
+
+                    float vel = (Float) res;
+                    float absVel = Math.abs(vel);
+                    if (absVel > 600f) {
+                        float boosted = vel * 1.45f;
+                        if (Math.abs(boosted) > 9500f) {
+                            boosted = Math.signum(vel) * 9500f;
+                        }
+                        param.setResult(boosted);
+                    }
+                }
+            };
+
+            XposedBridge.hookAllMethods(VelocityTracker.class, "nativeGetVelocity", releaseVelocityHook);
+            XposedBridge.hookAllMethods(VelocityTracker.class, "getYVelocity", releaseVelocityHook);
         } catch (Throwable ignored) {}
 
-        // 7. Фирменные скроллеры OnePlus 12
+        // Фирменные скроллеры OnePlus для системных/прочих списков
         try {
             Class<?> oplusOverScroller = XposedHelpers.findClassIfExists(
                 "android.widget.OplusOverScroller",
