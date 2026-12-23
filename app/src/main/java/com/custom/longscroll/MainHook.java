@@ -1,7 +1,6 @@
 package com.custom.longscroll;
 
 import android.content.Context;
-import android.view.VelocityTracker;
 import android.view.ViewConfiguration;
 import android.view.animation.Interpolator;
 import android.widget.OverScroller;
@@ -13,11 +12,11 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public class MainHook implements IXposedHookLoadPackage {
-    // Низкое трение (0.0014f), чтобы выкат оставался длинным как на Zenfone 9
-    private static final float ZENFONE_FRICTION = 0.0014f;
+    // Сверхнизкое трение (0.0011f): тянет список на 1.5–2 экрана даже при невысокой скорости
+    private static final float ZENFONE_FRICTION = 0.0011f;
 
-    // Неспешный потолок скорости (1800 пикс/сек)
-    private static final float ZENFONE_MAX_VELOCITY = 1800f;
+    // Сбалансированный потолок скорости для QHD+ экрана OnePlus 12 (середина между 1800 и 4200)
+    private static final int ZENFONE_MAX_VELOCITY = 3200;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -25,9 +24,9 @@ public class MainHook implements IXposedHookLoadPackage {
             return;
         }
 
-        XposedBridge.log("LongScroll v17: активен в " + lpparam.packageName);
+        XposedBridge.log("LongScroll v19: активен в " + lpparam.packageName);
 
-        // 1. Трение и потолок скорости в ViewConfiguration
+        // 1. Задаём низкое трение и потолок скорости в ViewConfiguration
         try {
             XposedHelpers.findAndHookMethod(
                 ViewConfiguration.class,
@@ -37,31 +36,11 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(
                 ViewConfiguration.class,
                 "getScaledMaximumFlingVelocity",
-                XC_MethodReplacement.returnConstant((int) ZENFONE_MAX_VELOCITY)
+                XC_MethodReplacement.returnConstant(ZENFONE_MAX_VELOCITY)
             );
         } catch (Throwable ignored) {}
 
-        // 2. Главный ограничитель: подменяем maxVelocity прямо в computeCurrentVelocity(units, maxVelocity)
-        // Этот метод вызывают ВСЕ списки (RecyclerView, ListView, Nova, Kate Mobile) перед броском
-        try {
-            XposedHelpers.findAndHookMethod(
-                VelocityTracker.class,
-                "computeCurrentVelocity",
-                int.class,
-                float.class,
-                new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        float maxVel = (Float) param.args[1];
-                        if (maxVel > ZENFONE_MAX_VELOCITY) {
-                            param.args[1] = ZENFONE_MAX_VELOCITY;
-                        }
-                    }
-                }
-            );
-        } catch (Throwable ignored) {}
-
-        // 3. Низкое трение в OverScroller для длинного выката
+        // 2. Низкое трение и мягкий ограничитель скорости в OverScroller и SplineOverScroller
         try {
             XposedHelpers.findAndHookMethod(
                 OverScroller.class,
@@ -85,6 +64,40 @@ public class MainHook implements IXposedHookLoadPackage {
             };
             XposedHelpers.findAndHookConstructor(OverScroller.class, Context.class, initHook);
             XposedHelpers.findAndHookConstructor(OverScroller.class, Context.class, Interpolator.class, initHook);
+
+            XposedBridge.hookAllMethods(OverScroller.class, "fling", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    clampIntArg(param.args, 3);
+                }
+            });
+
+            Class<?> splineClass = XposedHelpers.findClassIfExists(
+                "android.widget.OverScroller$SplineOverScroller",
+                lpparam.classLoader
+            );
+            if (splineClass != null) {
+                XposedBridge.hookAllMethods(splineClass, "fling", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        clampIntArg(param.args, 1);
+                    }
+                });
+            }
         } catch (Throwable ignored) {}
+    }
+
+    private void clampIntArg(Object[] args, int index) {
+        if (args == null || args.length <= index) return;
+        if (args[index] instanceof Integer) {
+            int velY = (Integer) args[index];
+            int absVel = Math.abs(velY);
+            if (absVel > ZENFONE_MAX_VELOCITY) {
+                int sign = velY > 0 ? 1 : -1;
+                // Мягкое сжатие вместо жёсткого обрубания, чтобы дистанция выката не терялась
+                int clamped = ZENFONE_MAX_VELOCITY + (int) (Math.sqrt(absVel - ZENFONE_MAX_VELOCITY) * 10.0);
+                args[index] = sign * clamped;
+            }
+        }
     }
 }
