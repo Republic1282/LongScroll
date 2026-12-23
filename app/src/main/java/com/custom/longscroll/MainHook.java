@@ -1,6 +1,7 @@
 package com.custom.longscroll;
 
 import android.content.Context;
+import android.view.VelocityTracker;
 import android.view.ViewConfiguration;
 import android.view.animation.Interpolator;
 import android.widget.OverScroller;
@@ -10,19 +11,23 @@ import de.robv.android.xposed.XC_MethodReplacement;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
-import java.lang.reflect.Field;
-import java.util.HashSet;
-import java.util.Set;
 
 public class MainHook implements IXposedHookLoadPackage {
-    // Пониженное трение (0.0015f), чтобы при неспешной скорости выкат оставался длинным как на Zenfone 9
-    private static final float ZENFONE_FRICTION = 0.0015f;
+    // Пониженное трение (0.0014f), чтобы выкат оставался длинным даже на невысокой скорости
+    private static final float ZENFONE_FRICTION = 0.0014f;
 
-    // Неспешная крейсерская скорость (2500 пикс/сек вместо 4200) — точно как на видео с Zenfone 9
-    private static final int ZENFONE_MAX_VELOCITY = 2500;
+    // Неспешный потолок скорости (1800 пикс/сек) — разница с v13 будет видна сразу
+    private static final int ZENFONE_MAX_VELOCITY = 1800;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
+        // Защита от запуска в камерах и системных процессах
+        if (lpparam.packageName.contains("camera") || lpparam.packageName.contains("agc")) {
+            return;
+        }
+
+        XposedBridge.log("LongScroll v16: активен в " + lpparam.packageName);
+
         // 1. Задаём трение и потолок скорости в ViewConfiguration
         try {
             XposedHelpers.findAndHookMethod(
@@ -40,7 +45,37 @@ public class MainHook implements IXposedHookLoadPackage {
             );
         } catch (Throwable ignored) {}
 
-        // 2. Настройка стандартного OverScroller (Nova Launcher, Kate Mobile и классические списки)
+        // 2. Бесшовный ограничитель пика в VelocityTracker (не трогает медленные свайпы ниже 1600)
+        XC_MethodHook smoothCapHook = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                Object res = param.getResult();
+                if (!(res instanceof Float)) return;
+
+                if (param.args != null && param.args.length == 3 && param.args[1] instanceof Integer) {
+                    if ((Integer) param.args[1] != 1) return; // Только ось Y
+                }
+
+                float rawVel = (Float) res;
+                float absVel = Math.abs(rawVel);
+                if (absVel <= 1600f) return;
+
+                float sign = Math.signum(rawVel);
+                float cappedVel = 1600f + (float) (Math.sqrt(absVel - 1600f) * 4.0);
+                if (cappedVel > ZENFONE_MAX_VELOCITY) {
+                    cappedVel = ZENFONE_MAX_VELOCITY;
+                }
+
+                param.setResult(sign * cappedVel);
+            }
+        };
+
+        try {
+            XposedBridge.hookAllMethods(VelocityTracker.class, "nativeGetVelocity", smoothCapHook);
+            XposedBridge.hookAllMethods(VelocityTracker.class, "getYVelocity", smoothCapHook);
+        } catch (Throwable ignored) {}
+
+        // 3. Настройка стандартного OverScroller и его внутреннего SplineOverScroller
         try {
             XposedHelpers.findAndHookMethod(
                 OverScroller.class,
@@ -68,116 +103,34 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(OverScroller.class, "fling", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    clampFlingVelocity(param.args);
+                    clampFlingVelocity(param.args, 3);
                 }
             });
-        } catch (Throwable ignored) {}
 
-        // 3. Настройка фирменных скроллеров OnePlus 12 (из дампа oplus-framework.jar)
-        String[] oplusScrollerClasses = {
-            "android.widget.OplusSpringOverScroller",
-            "android.widget.OplusSpringOverScroller$ReboundOverScroller",
-            "android.widget.OplusSpringOverScroller$ReboundOverScroller$ReboundConfig",
-            "android.widget.SpringOverScroller",
-            "android.widget.SpringOverScroller$ReboundOverScroller",
-            "android.widget.SpringOverScroller$ReboundOverScroller$ReboundConfig",
-            "android.widget.OplusOverScroller",
-            "android.widget.OplusOverScroller$OplusSplineOverScroller"
-        };
-
-        for (String className : oplusScrollerClasses) {
-            try {
-                Class<?> clazz = XposedHelpers.findClassIfExists(className, lpparam.classLoader);
-                if (clazz == null) continue;
-
-                XposedBridge.hookAllConstructors(clazz, new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        tuneScrollerDeep(param.thisObject, new HashSet<>(), 0);
-                    }
-                });
-
-                try {
-                    XposedHelpers.findAndHookMethod(
-                        clazz,
-                        "setFriction",
-                        float.class,
-                        new XC_MethodHook() {
-                            @Override
-                            protected void beforeHookedMethod(MethodHookParam param) {
-                                param.args[0] = ZENFONE_FRICTION;
-                            }
-                        }
-                    );
-                } catch (Throwable ignored) {}
-
-                XposedBridge.hookAllMethods(clazz, "fling", new XC_MethodHook() {
+            Class<?> splineClass = XposedHelpers.findClassIfExists(
+                "android.widget.OverScroller$SplineOverScroller",
+                lpparam.classLoader
+            );
+            if (splineClass != null) {
+                XposedBridge.hookAllMethods(splineClass, "fling", new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
-                        clampFlingVelocity(param.args);
-                        tuneScrollerDeep(param.thisObject, new HashSet<>(), 0);
+                        clampFlingVelocity(param.args, 1);
                     }
                 });
-            } catch (Throwable ignored) {}
-        }
+            }
+        } catch (Throwable ignored) {}
     }
 
-    private void clampFlingVelocity(Object[] args) {
-        if (args == null || args.length < 4) return;
-        if (args[3] instanceof Integer) {
-            int velY = (Integer) args[3];
+    private void clampFlingVelocity(Object[] args, int index) {
+        if (args == null || args.length <= index) return;
+        if (args[index] instanceof Integer) {
+            int velY = (Integer) args[index];
             int absVel = Math.abs(velY);
             if (absVel > ZENFONE_MAX_VELOCITY) {
                 int sign = velY > 0 ? 1 : -1;
-                int clamped = ZENFONE_MAX_VELOCITY + (int) (Math.sqrt(absVel - ZENFONE_MAX_VELOCITY) * 8.0);
-                args[3] = sign * clamped;
+                args[index] = sign * ZENFONE_MAX_VELOCITY;
             }
-        }
-    }
-
-    private void tuneScrollerDeep(Object obj, Set<Integer> visited, int depth) {
-        if (obj == null || depth > 4) return;
-        int id = System.identityHashCode(obj);
-        if (visited.contains(id)) return;
-        visited.add(id);
-
-        try {
-            XposedHelpers.callMethod(obj, "setFriction", ZENFONE_FRICTION);
-        } catch (Throwable ignored) {}
-
-        Class<?> cls = obj.getClass();
-        while (cls != null && cls != Object.class) {
-            for (Field f : cls.getDeclaredFields()) {
-                try {
-                    f.setAccessible(true);
-                    String name = f.getName().toLowerCase();
-                    Class<?> type = f.getType();
-
-                    if (type == float.class) {
-                        float val = f.getFloat(obj);
-                        if (name.contains("friction") && val > 0.0015f) {
-                            f.setFloat(obj, ZENFONE_FRICTION);
-                        } else if ((name.contains("damp") || name.contains("tension")) && val > 0.1f) {
-                            f.setFloat(obj, val * 0.40f);
-                        }
-                    } else if (type == double.class) {
-                        double val = f.getDouble(obj);
-                        if (name.contains("friction") && val > 0.01) {
-                            f.setDouble(obj, val * 0.35);
-                        } else if ((name.contains("damp") || name.contains("tension")) && val > 0.1) {
-                            f.setDouble(obj, val * 0.40);
-                        }
-                    } else if (!type.isPrimitive() && !type.getName().startsWith("android.content")
-                            && !type.getName().startsWith("android.view")) {
-                        Object nested = f.get(obj);
-                        if (nested != null && (name.contains("scroller") || name.contains("config")
-                                || name.contains("spring") || name.contains("rebound") || name.contains("ext"))) {
-                            tuneScrollerDeep(nested, visited, depth + 1);
-                        }
-                    }
-                } catch (Throwable ignored) {}
-            }
-            cls = cls.getSuperclass();
         }
     }
 }
