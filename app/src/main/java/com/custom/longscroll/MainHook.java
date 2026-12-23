@@ -15,16 +15,15 @@ import java.util.HashSet;
 import java.util.Set;
 
 public class MainHook implements IXposedHookLoadPackage {
-    // Точное трение как на видео с Zenfone 9: долгий, ровный выкат без резкой остановки
-    private static final float ZENFONE_FRICTION = 0.0022f;
+    // Пониженное трение (0.0015f), чтобы при неспешной скорости выкат оставался длинным как на Zenfone 9
+    private static final float ZENFONE_FRICTION = 0.0015f;
 
-    // Крейсерский потолок скорости броска (пикс/сек):
-    // не даёт списку срываться в быстрый полёт при резком свайпе, но и не создаёт рывков при ведении пальцем
-    private static final int ZENFONE_MAX_VELOCITY = 4200;
+    // Неспешная крейсерская скорость (2500 пикс/сек вместо 4200) — точно как на видео с Zenfone 9
+    private static final int ZENFONE_MAX_VELOCITY = 2500;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
-        // 1. Задаём трение и потолок скорости в ViewConfiguration (как в ZenUI / AOSP)
+        // 1. Задаём трение и потолок скорости в ViewConfiguration
         try {
             XposedHelpers.findAndHookMethod(
                 ViewConfiguration.class,
@@ -66,7 +65,6 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookConstructor(OverScroller.class, Context.class, initHook);
             XposedHelpers.findAndHookConstructor(OverScroller.class, Context.class, Interpolator.class, initHook);
 
-            // Ограничиваем пиковую скорость только в момент броска (fling), не трогая ведение пальцем
             XposedBridge.hookAllMethods(OverScroller.class, "fling", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
@@ -124,7 +122,6 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    // Мягко ограничивает пиковую скорость броска в методах fling(startX, startY, velocityX, velocityY, ...)
     private void clampFlingVelocity(Object[] args) {
         if (args == null || args.length < 4) return;
         if (args[3] instanceof Integer) {
@@ -132,8 +129,7 @@ public class MainHook implements IXposedHookLoadPackage {
             int absVel = Math.abs(velY);
             if (absVel > ZENFONE_MAX_VELOCITY) {
                 int sign = velY > 0 ? 1 : -1;
-                // Плавное сжатие сверхбыстрых рывков до крейсерской скорости Zenfone 9
-                int clamped = ZENFONE_MAX_VELOCITY + (int) (Math.sqrt(absVel - ZENFONE_MAX_VELOCITY) * 15.0);
+                int clamped = ZENFONE_MAX_VELOCITY + (int) (Math.sqrt(absVel - ZENFONE_MAX_VELOCITY) * 8.0);
                 args[3] = sign * clamped;
             }
         }
@@ -159,17 +155,17 @@ public class MainHook implements IXposedHookLoadPackage {
 
                     if (type == float.class) {
                         float val = f.getFloat(obj);
-                        if (name.contains("friction") && val > 0.0022f) {
+                        if (name.contains("friction") && val > 0.0015f) {
                             f.setFloat(obj, ZENFONE_FRICTION);
                         } else if ((name.contains("damp") || name.contains("tension")) && val > 0.1f) {
-                            f.setFloat(obj, val * 0.45f);
+                            f.setFloat(obj, val * 0.40f);
                         }
                     } else if (type == double.class) {
                         double val = f.getDouble(obj);
                         if (name.contains("friction") && val > 0.01) {
-                            f.setDouble(obj, val * 0.40);
+                            f.setDouble(obj, val * 0.35);
                         } else if ((name.contains("damp") || name.contains("tension")) && val > 0.1) {
-                            f.setDouble(obj, val * 0.45);
+                            f.setDouble(obj, val * 0.40);
                         }
                     } else if (!type.isPrimitive() && !type.getName().startsWith("android.content")
                             && !type.getName().startsWith("android.view")) {
