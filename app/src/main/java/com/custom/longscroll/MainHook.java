@@ -12,11 +12,11 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public class MainHook implements IXposedHookLoadPackage {
-    // Минимальное трение (0.0009f): позволяет резкому свайпу пролететь весь список до конца
-    private static final float ZENFONE_FRICTION = 0.0009f;
+    // Сбалансированное низкое трение (0.0018f): плавный долгий выкат без резкой остановки и без улёта в бесконечность
+    private static final float ZENFONE_FRICTION = 0.0018f;
 
-    // Высокий порог скорости (6500): спокойные свайпы остаются плавными, а резкие не обрезаются
-    private static final int MAX_VELOCITY_THRESHOLD = 6500;
+    // Высокий потолок скорости (24000): резкий взмах пальцем на 120 Гц не обрезается
+    private static final int MAX_VELOCITY_THRESHOLD = 24000;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -24,9 +24,9 @@ public class MainHook implements IXposedHookLoadPackage {
             return;
         }
 
-        XposedBridge.log("LongScroll v20: активен в " + lpparam.packageName);
+        XposedBridge.log("LongScroll v21: активен в " + lpparam.packageName);
 
-        // 1. Задаём сверхнизкое трение и нормальный потолок скорости в ViewConfiguration
+        // 1. Задаём низкое трение и снимаем искусственный потолок скорости в ViewConfiguration
         try {
             XposedHelpers.findAndHookMethod(
                 ViewConfiguration.class,
@@ -36,7 +36,7 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(
                 ViewConfiguration.class,
                 "getScaledMaximumFlingVelocity",
-                XC_MethodReplacement.returnConstant(12000)
+                XC_MethodReplacement.returnConstant(24000)
             );
         } catch (Throwable ignored) {}
 
@@ -49,11 +49,11 @@ public class MainHook implements IXposedHookLoadPackage {
                 lpparam.classLoader
             );
             if (splineClass != null) {
-                hookFlingOnly(splineClass, 1);
+                hookScrollerClass(splineClass, 1);
             }
         } catch (Throwable ignored) {}
 
-        // 3. Безопасная поддержка фирменного скроллера OnePlus (без рефлексивного перебора полей)
+        // 3. Полная поддержка фирменного скроллера OnePlus (OplusOverScroller и OplusSplineOverScroller)
         try {
             Class<?> oplusOverScroller = XposedHelpers.findClassIfExists(
                 "android.widget.OplusOverScroller",
@@ -68,7 +68,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 lpparam.classLoader
             );
             if (oplusSpline != null) {
-                hookFlingOnly(oplusSpline, 1);
+                hookScrollerClass(oplusSpline, 1);
             }
         } catch (Throwable ignored) {}
     }
@@ -115,8 +115,7 @@ public class MainHook implements IXposedHookLoadPackage {
                         int absVel = Math.abs(velY);
                         if (absVel > MAX_VELOCITY_THRESHOLD) {
                             int sign = velY > 0 ? 1 : -1;
-                            // Мягкое сжатие только экстремальных значений, сохраняющее энергию для пролёта до конца
-                            int clamped = MAX_VELOCITY_THRESHOLD + (int) (Math.sqrt(absVel - MAX_VELOCITY_THRESHOLD) * 28.0);
+                            int clamped = MAX_VELOCITY_THRESHOLD + (int) (Math.sqrt(absVel - MAX_VELOCITY_THRESHOLD) * 35);
                             param.args[velIndex] = sign * clamped;
                         }
                     }
