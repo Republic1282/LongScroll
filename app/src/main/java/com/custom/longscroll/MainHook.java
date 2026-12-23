@@ -16,16 +16,14 @@ import java.util.HashSet;
 import java.util.Set;
 
 public class MainHook implements IXposedHookLoadPackage {
-    // Низкое трение (0.0020f): обеспечивает долгий, равномерный и неспешный выкат до конца
+    // Низкое трение (0.0020f): плавный, неспешный и долгий выкат как в AOSP / Zenfone 9
     private static final float CUSTOM_FRICTION = 0.0020f;
-
-    // Мягкий потолок скорости (5000f): ограничивает только слишком быстрые рывки,
-    // не искажая обычные и медленные свайпы
+    // Мягкий потолок скорости (5000f), чтобы при резком рывке список не срывался
     private static final float MAX_VELOCITY_CAP = 5000f;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
-        // 1. Понижаем трение в ViewConfiguration (Nova Launcher, Kate Mobile и классические списки)
+        // 1. Базовое трение в ViewConfiguration (Nova Launcher, Kate Mobile и классические списки)
         try {
             XposedHelpers.findAndHookMethod(
                 ViewConfiguration.class,
@@ -34,7 +32,7 @@ public class MainHook implements IXposedHookLoadPackage {
             );
         } catch (Throwable ignored) {}
 
-        // 2. Устанавливаем низкое трение в стандартный OverScroller
+        // 2. Стандартный OverScroller
         try {
             XposedHelpers.findAndHookMethod(
                 OverScroller.class,
@@ -60,8 +58,7 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookConstructor(OverScroller.class, Context.class, Interpolator.class, initHook);
         } catch (Throwable ignored) {}
 
-        // 3. Бесшовный ограничитель пика: не трогает обычные свайпы (1:1 с пальцем — без рывков!),
-        // а только срезает избыточную скорость при резком взмахе
+        // 3. Бесшовный контроллер скорости (1:1 на спокойных свайпах без рывков + мягкий потолок 5000f)
         XC_MethodHook smoothCapHook = new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
@@ -69,17 +66,14 @@ public class MainHook implements IXposedHookLoadPackage {
                 if (!(res instanceof Float)) return;
 
                 if (param.args != null && param.args.length == 3 && param.args[1] instanceof Integer) {
-                    if ((Integer) param.args[1] != 1) return; // Только вертикальный скролл
+                    if ((Integer) param.args[1] != 1) return;
                 }
 
                 float rawVel = (Float) res;
                 float absVel = Math.abs(rawVel);
-
-                // Обычные и спокойные свайпы оставляем строго 1:1 с пальцем — это убирает рывок при отрыве
                 if (absVel <= 3500f) return;
 
                 float sign = Math.signum(rawVel);
-                // Мягкое сжатие только выше 3500 px/s
                 float cappedVel = 3500f + (float) (Math.sqrt(absVel - 3500f) * 22.0);
                 if (cappedVel > MAX_VELOCITY_CAP) {
                     cappedVel = MAX_VELOCITY_CAP;
@@ -94,15 +88,19 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(VelocityTracker.class, "getYVelocity", smoothCapHook);
         } catch (Throwable ignored) {}
 
-        // 4. Ослабляем вязкое торможение в фирменных скроллерах OnePlus (без «качелей» и рывков)
-        String[] scrollerClasses = {
+        // 4. Точные классы скроллеров OnePlus 12 (из дампа oplus-framework.jar)
+        String[] oplusScrollerClasses = {
+            "android.widget.OplusSpringOverScroller",
+            "android.widget.OplusSpringOverScroller$ReboundOverScroller",
+            "android.widget.OplusSpringOverScroller$ReboundOverScroller$ReboundConfig",
             "android.widget.SpringOverScroller",
+            "android.widget.SpringOverScroller$ReboundOverScroller",
+            "android.widget.SpringOverScroller$ReboundOverScroller$ReboundConfig",
             "android.widget.OplusOverScroller",
-            "com.oplus.widget.OplusOverScroller",
-            "com.coui.appcompat.scroll.SpringOverScroller"
+            "android.widget.OplusOverScroller$OplusSplineOverScroller"
         };
 
-        for (String className : scrollerClasses) {
+        for (String className : oplusScrollerClasses) {
             try {
                 Class<?> clazz = XposedHelpers.findClassIfExists(className, lpparam.classLoader);
                 if (clazz == null) continue;
@@ -127,12 +125,19 @@ public class MainHook implements IXposedHookLoadPackage {
                         }
                     );
                 } catch (Throwable ignored) {}
+
+                XposedBridge.hookAllMethods(clazz, "fling", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        tuneScrollerDeep(param.thisObject, new HashSet<>(), 0);
+                    }
+                });
             } catch (Throwable ignored) {}
         }
     }
 
     private void tuneScrollerDeep(Object obj, Set<Integer> visited, int depth) {
-        if (obj == null || depth > 3) return;
+        if (obj == null || depth > 4) return;
         int id = System.identityHashCode(obj);
         if (visited.contains(id)) return;
         visited.add(id);
@@ -153,20 +158,21 @@ public class MainHook implements IXposedHookLoadPackage {
                         float val = f.getFloat(obj);
                         if (name.contains("friction") && val > 0.0020f) {
                             f.setFloat(obj, CUSTOM_FRICTION);
-                        } else if (name.contains("damp") && val > 0.1f) {
-                            f.setFloat(obj, val * 0.52f);
+                        } else if ((name.contains("damp") || name.contains("tension")) && val > 0.1f) {
+                            f.setFloat(obj, val * 0.50f);
                         }
                     } else if (type == double.class) {
                         double val = f.getDouble(obj);
                         if (name.contains("friction") && val > 0.01) {
                             f.setDouble(obj, val * 0.42);
-                        } else if (name.contains("damp") && val > 0.1) {
-                            f.setDouble(obj, val * 0.52);
+                        } else if ((name.contains("damp") || name.contains("tension")) && val > 0.1) {
+                            f.setDouble(obj, val * 0.50);
                         }
                     } else if (!type.isPrimitive() && !type.getName().startsWith("android.content")
                             && !type.getName().startsWith("android.view")) {
                         Object nested = f.get(obj);
-                        if (nested != null && (name.contains("scroller") || name.contains("config") || name.contains("spring"))) {
+                        if (nested != null && (name.contains("scroller") || name.contains("config")
+                                || name.contains("spring") || name.contains("rebound") || name.contains("ext"))) {
                             tuneScrollerDeep(nested, visited, depth + 1);
                         }
                     }
