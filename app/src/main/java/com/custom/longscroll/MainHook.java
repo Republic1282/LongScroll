@@ -1,83 +1,48 @@
 package com.custom.longscroll;
 
-import android.content.Context;
+import android.view.VelocityTracker;
 import android.view.ViewConfiguration;
-import android.view.animation.Interpolator;
-import android.widget.OverScroller;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XC_MethodReplacement;
-import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public class MainHook implements IXposedHookLoadPackage {
-    // 0.015f - стандарт Android.
-    // 0.0025f - очень длинный, плавный выкат (сразу будет заметна разница).
+    // 0.015f - стандарт Android; 0.0025f - пониженное трение для классических списков
     private static final float CUSTOM_FRICTION = 0.0025f;
+    // Множитель скорости свайпа (2.0f = инерция в ~2 раза длиннее во всех приложениях)
+    private static final float VELOCITY_MULTIPLIER = 2.0f;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
-        XposedBridge.log("LongScroll: загружен в " + lpparam.packageName);
-
+        // 1. Понижаем базовое трение (для Nova Launcher и классического View)
         try {
-            // 1. Подменяем ViewConfiguration.getScrollFriction()
             XposedHelpers.findAndHookMethod(
                 ViewConfiguration.class,
                 "getScrollFriction",
                 XC_MethodReplacement.returnConstant(CUSTOM_FRICTION)
             );
-        } catch (Throwable t) {
-            XposedBridge.log("LongScroll error (ViewConfiguration): " + t.getMessage());
-        }
+        } catch (Throwable ignored) {}
 
-        try {
-            // 2. Хук на OverScroller.setFriction(float) и конструкторы
-            XposedHelpers.findAndHookMethod(
-                OverScroller.class,
-                "setFriction",
-                float.class,
-                new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        param.args[0] = CUSTOM_FRICTION;
-                    }
+        // 2. Универсально увеличиваем вертикальную скорость свайпа в VelocityTracker
+        // Работает во всех приложениях, включая Настройки OnePlus, Telegram и AndroidX RecyclerView
+        XC_MethodHook velocityHook = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                Object res = param.getResult();
+                if (res instanceof Float) {
+                    param.setResult((Float) res * VELOCITY_MULTIPLIER);
                 }
-            );
-
-            XC_MethodHook initHook = new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    try {
-                        ((OverScroller) param.thisObject).setFriction(CUSTOM_FRICTION);
-                    } catch (Throwable ignored) {}
-                }
-            };
-            XposedHelpers.findAndHookConstructor(OverScroller.class, Context.class, initHook);
-            XposedHelpers.findAndHookConstructor(OverScroller.class, Context.class, Interpolator.class, initHook);
-        } catch (Throwable t) {
-            XposedBridge.log("LongScroll error (OverScroller): " + t.getMessage());
-        }
-
-        try {
-            // 3. Хук на фирменный скроллер OnePlus / ColorOS (OplusOverScroller)
-            Class<?> oplusScroller = XposedHelpers.findClassIfExists("android.widget.OplusOverScroller", lpparam.classLoader);
-            if (oplusScroller != null) {
-                XposedBridge.log("LongScroll: найден OplusOverScroller в " + lpparam.packageName);
-                XposedHelpers.findAndHookMethod(
-                    oplusScroller,
-                    "setFriction",
-                    float.class,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            param.args[0] = CUSTOM_FRICTION;
-                        }
-                    }
-                );
             }
-        } catch (Throwable t) {
-            XposedBridge.log("LongScroll error (OplusOverScroller): " + t.getMessage());
-        }
+        };
+
+        try {
+            XposedHelpers.findAndHookMethod(VelocityTracker.class, "getYVelocity", velocityHook);
+        } catch (Throwable ignored) {}
+
+        try {
+            XposedHelpers.findAndHookMethod(VelocityTracker.class, "getYVelocity", int.class, velocityHook);
+        } catch (Throwable ignored) {}
     }
 }
