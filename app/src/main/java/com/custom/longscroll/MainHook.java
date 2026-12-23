@@ -8,20 +8,17 @@ import de.robv.android.xposed.XC_MethodReplacement;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
+import java.lang.reflect.Field;
 
 public class MainHook implements IXposedHookLoadPackage {
-    // Низкое трение как на чистом AOSP / Zenfone 9
-    private static final float CUSTOM_FRICTION = 0.0032f;
-    // Умеренная прибавка скорости (без рывка на старте)
-    private static final float VELOCITY_BOOST = 1.35f;
-    // Растяжение времени анимации скролла (убирает резкое торможение OnePlus в конце)
-    private static final float DURATION_STRETCH = 1.75f;
+    // 0.015f - стандарт; 0.0030f - долгий плавный выкат без резкой остановки
+    private static final float CUSTOM_FRICTION = 0.0030f;
+    // Небольшая прибавка скорости (1.25f) без рывка на старте
+    private static final float VELOCITY_BOOST = 1.25f;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
-        XposedBridge.log("LongScroll v4 (Zenfone physics): " + lpparam.packageName);
-
-        // 1. Понижаем базовое трение
+        // 1. Базовое трение (для Nova Launcher и стандартных списков)
         try {
             XposedHelpers.findAndHookMethod(
                 ViewConfiguration.class,
@@ -34,7 +31,7 @@ public class MainHook implements IXposedHookLoadPackage {
             return;
         }
 
-        // 2. Мягкое увеличение скорости без резкого рывка
+        // 2. Плавное усиление скорости свайпа без резкого толчка
         XC_MethodHook velocityHook = new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
@@ -55,25 +52,60 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(VelocityTracker.class, "getYVelocity", velocityHook);
         } catch (Throwable ignored) {}
 
-        // 3. Растягиваем длительность затухания в OverScroller / SplineOverScroller,
-        // чтобы убрать фирменное «вязкое» торможение OxygenOS в конце прокрутки
-        try {
-            Class<?> splineScroller = XposedHelpers.findClassIfExists(
-                "android.widget.OverScroller$SplineOverScroller",
-                lpparam.classLoader
-            );
-            if (splineScroller != null) {
-                XposedBridge.hookAllMethods(splineScroller, "fling", new XC_MethodHook() {
+        // 3. Снижаем трение/демпфирование внутри фирменных скроллеров OnePlus / OPPO (SpringOverScroller / OplusOverScroller)
+        String[] scrollerClasses = {
+            "android.widget.SpringOverScroller",
+            "android.widget.OplusOverScroller",
+            "com.oplus.widget.OplusOverScroller",
+            "com.coui.appcompat.scroll.SpringOverScroller"
+        };
+
+        for (String className : scrollerClasses) {
+            try {
+                Class<?> clazz = XposedHelpers.findClassIfExists(className, lpparam.classLoader);
+                if (clazz == null) continue;
+
+                // Вызываем setFriction(CUSTOM_FRICTION) после создания объекта скроллера
+                XposedBridge.hookAllConstructors(clazz, new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         try {
-                            int duration = XposedHelpers.getIntField(param.thisObject, "mDuration");
-                            if (duration > 0) {
-                                XposedHelpers.setIntField(param.thisObject, "mDuration", (int) (duration * DURATION_STRETCH));
-                            }
+                            XposedHelpers.callMethod(param.thisObject, "setFriction", CUSTOM_FRICTION);
                         } catch (Throwable ignored) {}
+                        lowerInternalFrictionFields(param.thisObject);
                     }
                 });
+
+                // Блокируем попытки оболочки вернуть высокое трение обратно
+                try {
+                    XposedHelpers.findAndHookMethod(
+                        clazz,
+                        "setFriction",
+                        float.class,
+                        new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                param.args[0] = CUSTOM_FRICTION;
+                            }
+                        }
+                    );
+                } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    // Находим внутренние поля трения/демпфирования в SpringOverScroller и снижаем их
+    private void lowerInternalFrictionFields(Object scroller) {
+        try {
+            for (Field f : scroller.getClass().getDeclaredFields()) {
+                String name = f.getName().toLowerCase();
+                if (f.getType() == float.class && (name.contains("friction") || name.contains("damp"))) {
+                    f.setAccessible(true);
+                    float current = f.getFloat(scroller);
+                    if (current > 0.005f) {
+                        f.setFloat(scroller, CUSTOM_FRICTION);
+                    }
+                }
             }
         } catch (Throwable ignored) {}
     }
