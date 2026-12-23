@@ -10,16 +10,21 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public class MainHook implements IXposedHookLoadPackage {
-    // 0.015f - стандарт; 0.0045f - мягкое трение для Nova Launcher (без избыточного разгона)
-    private static final float CUSTOM_FRICTION = 0.0045f;
+    // 0.015f - стандарт; 0.0040f - ровный длинный выкат для Nova Launcher
+    private static final float CUSTOM_FRICTION = 0.0040f;
 
-    // Порог скорости (пикс/сек): медленные свайпы ниже этого значения не усиливаются (убирает рывок)
-    private static final float MIN_FLING_THRESHOLD = 1500f;
-    // Максимальный плавный множитель для уверенных свайпов (вместо резких 2.2f)
-    private static final float MAX_BOOST = 1.40f;
+    // Минимальный порог скорости (600 px/s): отсекает только случайные микродвижения,
+    // но подхватывает все обычные свайпы
+    private static final float MIN_FLING_THRESHOLD = 600f;
+    // Базовый множитель для обычных свайпов (сразу убирает вязкость OnePlus)
+    private static final float BASE_BOOST = 1.45f;
+    // Максимальный множитель для сильных свайпов (меньше прежних 2.2f, чтобы не было рывка)
+    private static final float MAX_BOOST = 1.80f;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
+        XposedBridge.log("LongScroll v3: активен в " + lpparam.packageName);
+
         // 1. Трение для классических списков (Nova Launcher и др.)
         try {
             XposedHelpers.findAndHookMethod(
@@ -29,12 +34,12 @@ public class MainHook implements IXposedHookLoadPackage {
             );
         } catch (Throwable ignored) {}
 
-        // В Nova Launcher уже идеально работает трение — не добавляем туда множитель скорости
+        // Для Nova Launcher оставляем только трение, чтобы не было двойного ускорения
         if ("com.teslacoilsw.launcher".equals(lpparam.packageName)) {
             return;
         }
 
-        // 2. Прогрессивный перехват скорости (плавный выкат без резкого старта на слабых свайпах)
+        // 2. Плавный перехват скорости (компенсация торможения OxygenOS без резкого скачка)
         XC_MethodHook velocityHook = new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
@@ -49,14 +54,13 @@ public class MainHook implements IXposedHookLoadPackage {
                 float velocity = (Float) res;
                 float absVel = Math.abs(velocity);
 
-                // Медленные свайпы (до 1500 px/s) оставляем 1:1 для точного контроля
                 if (absVel <= MIN_FLING_THRESHOLD) {
                     return;
                 }
 
-                // Плавное нарастание множителя от 1.0 до MAX_BOOST (1.40) в зависимости от силы свайпа
-                float ratio = Math.min((absVel - MIN_FLING_THRESHOLD) / 4500f, 1.0f);
-                float smoothMultiplier = 1.0f + (MAX_BOOST - 1.0f) * ratio;
+                // Плавный переход от BASE_BOOST (1.45) до MAX_BOOST (1.80)
+                float ratio = Math.min((absVel - MIN_FLING_THRESHOLD) / 4000f, 1.0f);
+                float smoothMultiplier = BASE_BOOST + (MAX_BOOST - BASE_BOOST) * ratio;
 
                 param.setResult(velocity * smoothMultiplier);
             }
