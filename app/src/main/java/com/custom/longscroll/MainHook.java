@@ -1,7 +1,6 @@
 package com.custom.longscroll;
 
 import android.content.Context;
-import android.view.VelocityTracker;
 import android.view.ViewConfiguration;
 import android.view.animation.Interpolator;
 import android.widget.OverScroller;
@@ -16,23 +15,33 @@ import java.util.HashSet;
 import java.util.Set;
 
 public class MainHook implements IXposedHookLoadPackage {
-    // Низкое трение (0.0020f): плавный, неспешный и долгий выкат как в AOSP / Zenfone 9
-    private static final float CUSTOM_FRICTION = 0.0020f;
-    // Мягкий потолок скорости (5000f), чтобы при резком рывке список не срывался
-    private static final float MAX_VELOCITY_CAP = 5000f;
+    // Точное трение как на видео с Zenfone 9: долгий, ровный выкат без резкой остановки
+    private static final float ZENFONE_FRICTION = 0.0022f;
+
+    // Крейсерский потолок скорости броска (пикс/сек):
+    // не даёт списку срываться в быстрый полёт при резком свайпе, но и не создаёт рывков при ведении пальцем
+    private static final int ZENFONE_MAX_VELOCITY = 4200;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
-        // 1. Базовое трение в ViewConfiguration (Nova Launcher, Kate Mobile и классические списки)
+        // 1. Задаём трение и потолок скорости в ViewConfiguration (как в ZenUI / AOSP)
         try {
             XposedHelpers.findAndHookMethod(
                 ViewConfiguration.class,
                 "getScrollFriction",
-                XC_MethodReplacement.returnConstant(CUSTOM_FRICTION)
+                XC_MethodReplacement.returnConstant(ZENFONE_FRICTION)
             );
         } catch (Throwable ignored) {}
 
-        // 2. Стандартный OverScroller
+        try {
+            XposedHelpers.findAndHookMethod(
+                ViewConfiguration.class,
+                "getScaledMaximumFlingVelocity",
+                XC_MethodReplacement.returnConstant(ZENFONE_MAX_VELOCITY)
+            );
+        } catch (Throwable ignored) {}
+
+        // 2. Настройка стандартного OverScroller (Nova Launcher, Kate Mobile и классические списки)
         try {
             XposedHelpers.findAndHookMethod(
                 OverScroller.class,
@@ -41,7 +50,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
-                        param.args[0] = CUSTOM_FRICTION;
+                        param.args[0] = ZENFONE_FRICTION;
                     }
                 }
             );
@@ -50,45 +59,23 @@ public class MainHook implements IXposedHookLoadPackage {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     try {
-                        ((OverScroller) param.thisObject).setFriction(CUSTOM_FRICTION);
+                        ((OverScroller) param.thisObject).setFriction(ZENFONE_FRICTION);
                     } catch (Throwable ignored) {}
                 }
             };
             XposedHelpers.findAndHookConstructor(OverScroller.class, Context.class, initHook);
             XposedHelpers.findAndHookConstructor(OverScroller.class, Context.class, Interpolator.class, initHook);
+
+            // Ограничиваем пиковую скорость только в момент броска (fling), не трогая ведение пальцем
+            XposedBridge.hookAllMethods(OverScroller.class, "fling", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    clampFlingVelocity(param.args);
+                }
+            });
         } catch (Throwable ignored) {}
 
-        // 3. Бесшовный контроллер скорости (1:1 на спокойных свайпах без рывков + мягкий потолок 5000f)
-        XC_MethodHook smoothCapHook = new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                Object res = param.getResult();
-                if (!(res instanceof Float)) return;
-
-                if (param.args != null && param.args.length == 3 && param.args[1] instanceof Integer) {
-                    if ((Integer) param.args[1] != 1) return;
-                }
-
-                float rawVel = (Float) res;
-                float absVel = Math.abs(rawVel);
-                if (absVel <= 3500f) return;
-
-                float sign = Math.signum(rawVel);
-                float cappedVel = 3500f + (float) (Math.sqrt(absVel - 3500f) * 22.0);
-                if (cappedVel > MAX_VELOCITY_CAP) {
-                    cappedVel = MAX_VELOCITY_CAP;
-                }
-
-                param.setResult(sign * cappedVel);
-            }
-        };
-
-        try {
-            XposedBridge.hookAllMethods(VelocityTracker.class, "nativeGetVelocity", smoothCapHook);
-            XposedBridge.hookAllMethods(VelocityTracker.class, "getYVelocity", smoothCapHook);
-        } catch (Throwable ignored) {}
-
-        // 4. Точные классы скроллеров OnePlus 12 (из дампа oplus-framework.jar)
+        // 3. Настройка фирменных скроллеров OnePlus 12 (из дампа oplus-framework.jar)
         String[] oplusScrollerClasses = {
             "android.widget.OplusSpringOverScroller",
             "android.widget.OplusSpringOverScroller$ReboundOverScroller",
@@ -120,7 +107,7 @@ public class MainHook implements IXposedHookLoadPackage {
                         new XC_MethodHook() {
                             @Override
                             protected void beforeHookedMethod(MethodHookParam param) {
-                                param.args[0] = CUSTOM_FRICTION;
+                                param.args[0] = ZENFONE_FRICTION;
                             }
                         }
                     );
@@ -129,10 +116,26 @@ public class MainHook implements IXposedHookLoadPackage {
                 XposedBridge.hookAllMethods(clazz, "fling", new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
+                        clampFlingVelocity(param.args);
                         tuneScrollerDeep(param.thisObject, new HashSet<>(), 0);
                     }
                 });
             } catch (Throwable ignored) {}
+        }
+    }
+
+    // Мягко ограничивает пиковую скорость броска в методах fling(startX, startY, velocityX, velocityY, ...)
+    private void clampFlingVelocity(Object[] args) {
+        if (args == null || args.length < 4) return;
+        if (args[3] instanceof Integer) {
+            int velY = (Integer) args[3];
+            int absVel = Math.abs(velY);
+            if (absVel > ZENFONE_MAX_VELOCITY) {
+                int sign = velY > 0 ? 1 : -1;
+                // Плавное сжатие сверхбыстрых рывков до крейсерской скорости Zenfone 9
+                int clamped = ZENFONE_MAX_VELOCITY + (int) (Math.sqrt(absVel - ZENFONE_MAX_VELOCITY) * 15.0);
+                args[3] = sign * clamped;
+            }
         }
     }
 
@@ -143,7 +146,7 @@ public class MainHook implements IXposedHookLoadPackage {
         visited.add(id);
 
         try {
-            XposedHelpers.callMethod(obj, "setFriction", CUSTOM_FRICTION);
+            XposedHelpers.callMethod(obj, "setFriction", ZENFONE_FRICTION);
         } catch (Throwable ignored) {}
 
         Class<?> cls = obj.getClass();
@@ -156,17 +159,17 @@ public class MainHook implements IXposedHookLoadPackage {
 
                     if (type == float.class) {
                         float val = f.getFloat(obj);
-                        if (name.contains("friction") && val > 0.0020f) {
-                            f.setFloat(obj, CUSTOM_FRICTION);
+                        if (name.contains("friction") && val > 0.0022f) {
+                            f.setFloat(obj, ZENFONE_FRICTION);
                         } else if ((name.contains("damp") || name.contains("tension")) && val > 0.1f) {
-                            f.setFloat(obj, val * 0.50f);
+                            f.setFloat(obj, val * 0.45f);
                         }
                     } else if (type == double.class) {
                         double val = f.getDouble(obj);
                         if (name.contains("friction") && val > 0.01) {
-                            f.setDouble(obj, val * 0.42);
+                            f.setDouble(obj, val * 0.40);
                         } else if ((name.contains("damp") || name.contains("tension")) && val > 0.1) {
-                            f.setDouble(obj, val * 0.50);
+                            f.setDouble(obj, val * 0.45);
                         }
                     } else if (!type.isPrimitive() && !type.getName().startsWith("android.content")
                             && !type.getName().startsWith("android.view")) {
