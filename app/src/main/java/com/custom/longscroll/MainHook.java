@@ -1,10 +1,7 @@
 package com.custom.longscroll;
 
 import android.content.Context;
-import android.view.MotionEvent;
-import android.view.VelocityTracker;
 import android.view.ViewConfiguration;
-import android.view.ViewGroup;
 import android.view.animation.Interpolator;
 import android.widget.AbsListView;
 import android.widget.OverScroller;
@@ -18,10 +15,8 @@ import java.lang.reflect.Field;
 
 public class MainHook implements IXposedHookLoadPackage {
     private static final float ZENFONE_FRICTION = 0.0009f;
-    private static final float NOVA_FRICTION = 0.0007f;
+    private static final float NOVA_FRICTION = 0.00075f;
     private static final int MAX_VELOCITY_THRESHOLD = 6500;
-
-    private static boolean isNovaFingerReleased = false;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -61,51 +56,10 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         } catch (Throwable ignored) {}
 
-        // 2. ИЗОЛИРОВАННО ТОЛЬКО ДЛЯ NOVA LAUNCHER (com.teslacoilsw.launcher)
+        // 2. ИЗОЛИРОВАННО ТОЛЬКО ДЛЯ NOVA LAUNCHER (по дампу classes.dex)
         if (isNova) {
-            try {
-                XposedHelpers.findAndHookMethod(
-                    ViewGroup.class,
-                    "dispatchTouchEvent",
-                    MotionEvent.class,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            MotionEvent ev = (MotionEvent) param.args[0];
-                            if (ev != null) {
-                                isNovaFingerReleased = (ev.getActionMasked() == MotionEvent.ACTION_UP);
-                            }
-                        }
-                    }
-                );
-
-                XC_MethodHook novaVelocityHook = new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        if (!isNovaFingerReleased) return;
-
-                        Object res = param.getResult();
-                        if (!(res instanceof Float)) return;
-
-                        if (param.args != null && param.args.length == 3 && param.args[1] instanceof Integer) {
-                            if ((Integer) param.args[1] != 1) return;
-                        }
-
-                        float vel = (Float) res;
-                        float absVel = Math.abs(vel);
-                        if (absVel > 500f) {
-                            float boosted = vel * 1.45f;
-                            if (Math.abs(boosted) > 10500f) {
-                                boosted = Math.signum(vel) * 10500f;
-                            }
-                            param.setResult(boosted);
-                        }
-                    }
-                };
-
-                XposedBridge.hookAllMethods(VelocityTracker.class, "nativeGetVelocity", novaVelocityHook);
-                XposedBridge.hookAllMethods(VelocityTracker.class, "getYVelocity", novaVelocityHook);
-            } catch (Throwable ignored) {}
+            hookAndroidXFling("com.android.launcher3.allapps.AllAppsRecyclerView", 1, 1.55f, lpparam.classLoader);
+            hookAndroidXFling("androidx.recyclerview.widget.RecyclerView", 1, 1.55f, lpparam.classLoader);
             return;
         }
 
@@ -188,8 +142,8 @@ public class MainHook implements IXposedHookLoadPackage {
                     if (param.args != null && param.args.length > velIndex && param.args[velIndex] instanceof Integer) {
                         int vel = (Integer) param.args[velIndex];
                         int boosted = (int) (vel * multiplier);
-                        if (Math.abs(boosted) > 10500) {
-                            boosted = (vel > 0 ? 1 : -1) * 10500;
+                        if (Math.abs(boosted) > 11500) {
+                            boosted = (vel > 0 ? 1 : -1) * 11500;
                         }
                         param.args[velIndex] = boosted;
                     }
