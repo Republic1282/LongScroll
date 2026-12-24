@@ -1,7 +1,10 @@
 package com.custom.longscroll;
 
 import android.content.Context;
+import android.view.MotionEvent;
+import android.view.VelocityTracker;
 import android.view.ViewConfiguration;
+import android.view.ViewGroup;
 import android.view.animation.Interpolator;
 import android.widget.AbsListView;
 import android.widget.OverScroller;
@@ -15,8 +18,10 @@ import java.lang.reflect.Field;
 
 public class MainHook implements IXposedHookLoadPackage {
     private static final float ZENFONE_FRICTION = 0.0009f;
-    private static final float NOVA_FRICTION = 0.00075f;
+    private static final float NOVA_FRICTION = 0.0007f;
     private static final int MAX_VELOCITY_THRESHOLD = 6500;
+
+    private static boolean isNovaFingerReleased = false;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -45,25 +50,73 @@ public class MainHook implements IXposedHookLoadPackage {
             );
         } catch (Throwable ignored) {}
 
-        hookScrollerClass(OverScroller.class, 3, targetFriction, isNova);
+        hookScrollerClass(OverScroller.class, 3, targetFriction);
         try {
             Class<?> splineClass = XposedHelpers.findClassIfExists(
                 "android.widget.OverScroller$SplineOverScroller",
                 lpparam.classLoader
             );
             if (splineClass != null) {
-                hookFlingOnly(splineClass, 1, isNova);
+                hookFlingOnly(splineClass, 1);
             }
         } catch (Throwable ignored) {}
 
-        // 2. Telegram (org.telegram.ui.Components.Scroller)
+        // 2. ИЗОЛИРОВАННО ТОЛЬКО ДЛЯ NOVA LAUNCHER (com.teslacoilsw.launcher)
+        if (isNova) {
+            try {
+                XposedHelpers.findAndHookMethod(
+                    ViewGroup.class,
+                    "dispatchTouchEvent",
+                    MotionEvent.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            MotionEvent ev = (MotionEvent) param.args[0];
+                            if (ev != null) {
+                                isNovaFingerReleased = (ev.getActionMasked() == MotionEvent.ACTION_UP);
+                            }
+                        }
+                    }
+                );
+
+                XC_MethodHook novaVelocityHook = new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (!isNovaFingerReleased) return;
+
+                        Object res = param.getResult();
+                        if (!(res instanceof Float)) return;
+
+                        if (param.args != null && param.args.length == 3 && param.args[1] instanceof Integer) {
+                            if ((Integer) param.args[1] != 1) return;
+                        }
+
+                        float vel = (Float) res;
+                        float absVel = Math.abs(vel);
+                        if (absVel > 500f) {
+                            float boosted = vel * 1.45f;
+                            if (Math.abs(boosted) > 10500f) {
+                                boosted = Math.signum(vel) * 10500f;
+                            }
+                            param.setResult(boosted);
+                        }
+                    }
+                };
+
+                XposedBridge.hookAllMethods(VelocityTracker.class, "nativeGetVelocity", novaVelocityHook);
+                XposedBridge.hookAllMethods(VelocityTracker.class, "getYVelocity", novaVelocityHook);
+            } catch (Throwable ignored) {}
+            return;
+        }
+
+        // 3. Telegram (org.telegram.ui.Components.Scroller)
         try {
             Class<?> tgScroller = XposedHelpers.findClassIfExists(
                 "org.telegram.ui.Components.Scroller",
                 lpparam.classLoader
             );
             if (tgScroller != null) {
-                hookScrollerClass(tgScroller, 3, ZENFONE_FRICTION, false);
+                hookScrollerClass(tgScroller, 3, ZENFONE_FRICTION);
                 XposedBridge.hookAllConstructors(tgScroller, new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
@@ -73,7 +126,7 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         } catch (Throwable ignored) {}
 
-        // 3. Kate Mobile / Kate FLite (AbsListView)
+        // 4. Kate Mobile / Kate FLite (AbsListView)
         if (pkg.contains("kate")) {
             try {
                 XposedHelpers.findAndHookMethod(
@@ -98,20 +151,20 @@ public class MainHook implements IXposedHookLoadPackage {
             } catch (Throwable ignored) {}
         }
 
-        // 4. ЮMoney (ru.yoo.money)
+        // 5. ЮMoney (ru.yoo.money)
         if (pkg.equals("ru.yoo.money")) {
             hookAndroidXFling("androidx.recyclerview.widget.RecyclerView", 1, 1.55f, lpparam.classLoader);
             hookAndroidXFling("androidx.core.widget.NestedScrollView", 0, 1.55f, lpparam.classLoader);
         }
 
-        // 5. Фирменные скроллеры OnePlus 12
+        // 6. Фирменные скроллеры OnePlus 12
         try {
             Class<?> oplusOverScroller = XposedHelpers.findClassIfExists(
                 "android.widget.OplusOverScroller",
                 lpparam.classLoader
             );
             if (oplusOverScroller != null) {
-                hookScrollerClass(oplusOverScroller, 3, targetFriction, false);
+                hookScrollerClass(oplusOverScroller, 3, targetFriction);
             }
 
             Class<?> oplusSpline = XposedHelpers.findClassIfExists(
@@ -119,7 +172,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 lpparam.classLoader
             );
             if (oplusSpline != null) {
-                hookFlingOnly(oplusSpline, 1, false);
+                hookFlingOnly(oplusSpline, 1);
             }
         } catch (Throwable ignored) {}
     }
@@ -145,7 +198,7 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {}
     }
 
-    private void hookScrollerClass(Class<?> clazz, final int velIndex, final float friction, final boolean isNova) {
+    private void hookScrollerClass(Class<?> clazz, final int velIndex, final float friction) {
         try {
             XposedHelpers.findAndHookMethod(
                 clazz,
@@ -174,10 +227,10 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookConstructor(clazz, Context.class, Interpolator.class, initHook);
         } catch (Throwable ignored) {}
 
-        hookFlingOnly(clazz, velIndex, isNova);
+        hookFlingOnly(clazz, velIndex);
     }
 
-    private void hookFlingOnly(Class<?> clazz, final int velIndex, final boolean isNova) {
+    private void hookFlingOnly(Class<?> clazz, final int velIndex) {
         try {
             XposedBridge.hookAllMethods(clazz, "fling", new XC_MethodHook() {
                 @Override
@@ -185,18 +238,10 @@ public class MainHook implements IXposedHookLoadPackage {
                     if (param.args != null && param.args.length > velIndex && param.args[velIndex] instanceof Integer) {
                         int velY = (Integer) param.args[velIndex];
                         int absVel = Math.abs(velY);
-                        int sign = velY > 0 ? 1 : -1;
-
-                        // Для Nova Launcher добавляем мягкую +18% поддержку импульса, чтобы меню легко долетало до конца
-                        if (isNova && absVel > 500) {
-                            absVel = (int) (absVel * 1.18f);
-                        }
-
                         if (absVel > MAX_VELOCITY_THRESHOLD) {
+                            int sign = velY > 0 ? 1 : -1;
                             int clamped = MAX_VELOCITY_THRESHOLD + (int) (Math.sqrt(absVel - MAX_VELOCITY_THRESHOLD) * 28.0);
                             param.args[velIndex] = sign * clamped;
-                        } else {
-                            param.args[velIndex] = sign * absVel;
                         }
                     }
                 }
