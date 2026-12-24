@@ -15,7 +15,6 @@ import java.lang.reflect.Field;
 
 public class MainHook implements IXposedHookLoadPackage {
     private static final float ZENFONE_FRICTION = 0.0009f;
-    // Меньше трения для Nova (0.00055f), чтобы список дольше катился в конце, как в Telegram
     private static final float NOVA_FRICTION = 0.00055f;
     private static final int MAX_VELOCITY_THRESHOLD = 6500;
 
@@ -32,7 +31,7 @@ public class MainHook implements IXposedHookLoadPackage {
         final boolean isNova = pkg.equals("com.teslacoilsw.launcher");
         final float targetFriction = isNova ? NOVA_FRICTION : ZENFONE_FRICTION;
 
-        // 1. Базовый слой
+        // 1. Базовый слой (работает в Telegram, Kate, Ozon, WB, Nova)
         try {
             XposedHelpers.findAndHookMethod(
                 ViewConfiguration.class,
@@ -42,7 +41,7 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(
                 ViewConfiguration.class,
                 "getScaledMaximumFlingVelocity",
-                XC_MethodReplacement.returnConstant(isNova ? 7500 : 12000)
+                XC_MethodReplacement.returnConstant(isNova ? 9200 : 12000)
             );
         } catch (Throwable ignored) {}
 
@@ -57,10 +56,10 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         } catch (Throwable ignored) {}
 
-        // 2. ИЗОЛИРОВАННО ДЛЯ NOVA LAUNCHER: убираем резкий старт (1.12f вместо 1.55f) и тянем хвост (0.00055f)
+        // 2. ИЗОЛИРОВАННО ДЛЯ NOVA LAUNCHER: плавный старт без рывка + длинный выкат как в Telegram
         if (isNova) {
-            hookAndroidXFling("com.android.launcher3.allapps.AllAppsRecyclerView", 1, 1.12f, 7500, lpparam.classLoader);
-            hookAndroidXFling("androidx.recyclerview.widget.RecyclerView", 1, 1.12f, 7500, lpparam.classLoader);
+            hookNovaSmoothFling("com.android.launcher3.allapps.AllAppsRecyclerView", lpparam.classLoader);
+            hookNovaSmoothFling("androidx.recyclerview.widget.RecyclerView", lpparam.classLoader);
             return;
         }
 
@@ -129,6 +128,32 @@ public class MainHook implements IXposedHookLoadPackage {
             if (oplusSpline != null) {
                 hookFlingOnly(oplusSpline, 1);
             }
+        } catch (Throwable ignored) {}
+    }
+
+    private void hookNovaSmoothFling(String className, ClassLoader cl) {
+        try {
+            Class<?> clazz = XposedHelpers.findClassIfExists(className, cl);
+            if (clazz == null) return;
+
+            XposedBridge.hookAllMethods(clazz, "fling", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (param.args != null && param.args.length > 1 && param.args[1] instanceof Integer) {
+                        int vel = (Integer) param.args[1];
+                        int absVel = Math.abs(vel);
+                        if (absVel < 400) return;
+
+                        int sign = vel > 0 ? 1 : -1;
+                        float boost = (absVel < 2500) ? 1.18f : 1.40f;
+                        int finalVel = (int) (absVel * boost);
+                        if (finalVel > 9200) {
+                            finalVel = 9200;
+                        }
+                        param.args[1] = sign * finalVel;
+                    }
+                }
+            });
         } catch (Throwable ignored) {}
     }
 
