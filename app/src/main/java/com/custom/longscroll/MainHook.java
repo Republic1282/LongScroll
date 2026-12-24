@@ -15,7 +15,8 @@ import java.lang.reflect.Field;
 
 public class MainHook implements IXposedHookLoadPackage {
     private static final float ZENFONE_FRICTION = 0.0009f;
-    private static final float NOVA_FRICTION = 0.00045f;
+    // Минимальное трение для Nova (0.00035f), чтобы перебить встроенное торможение лаунчера
+    private static final float NOVA_FRICTION = 0.00035f;
     private static final int MAX_VELOCITY_THRESHOLD = 6500;
 
     @Override
@@ -31,7 +32,7 @@ public class MainHook implements IXposedHookLoadPackage {
         final boolean isNova = pkg.equals("com.teslacoilsw.launcher");
         final float targetFriction = isNova ? NOVA_FRICTION : ZENFONE_FRICTION;
 
-        // 1. Базовый слой (работает в Telegram, Kate, Ozon, WB, Nova)
+        // 1. Базовый слой
         try {
             XposedHelpers.findAndHookMethod(
                 ViewConfiguration.class,
@@ -41,43 +42,15 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(
                 ViewConfiguration.class,
                 "getScaledMaximumFlingVelocity",
-                XC_MethodReplacement.returnConstant(isNova ? 9000 : 12000)
+                XC_MethodReplacement.returnConstant(12000)
             );
         } catch (Throwable ignored) {}
 
-        // 2. ИЗОЛИРОВАННО ДЛЯ NOVA LAUNCHER:
-        // Убираем тормозящий Interpolator из OverScroller, чтобы сработало низкое трение 0.00045f
+        // 2. ИЗОЛИРОВАННО ДЛЯ NOVA LAUNCHER (включая фирменные скроллеры OnePlus 12)
         if (isNova) {
+            hookNovaScroller(OverScroller.class, lpparam.classLoader);
+
             try {
-                XposedBridge.hookAllConstructors(OverScroller.class, new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        if (param.args != null && param.args.length >= 2 && param.args[1] instanceof Interpolator) {
-                            param.args[1] = null; // Отключаем кастомный тормоз Nova Launcher
-                        }
-                    }
-
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        try {
-                            ((OverScroller) param.thisObject).setFriction(NOVA_FRICTION);
-                        } catch (Throwable ignored) {}
-                        lowerFrictionField(param.thisObject, NOVA_FRICTION);
-                    }
-                });
-
-                XposedHelpers.findAndHookMethod(
-                    OverScroller.class,
-                    "setFriction",
-                    float.class,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            param.args[0] = NOVA_FRICTION;
-                        }
-                    }
-                );
-
                 Class<?> splineClass = XposedHelpers.findClassIfExists(
                     "android.widget.OverScroller$SplineOverScroller",
                     lpparam.classLoader
@@ -91,7 +64,29 @@ public class MainHook implements IXposedHookLoadPackage {
                     });
                 }
 
-                // Мягкий старт без рывка (1.15x)
+                // Фирменные скроллеры OnePlus, которые в прошлой версии не доходили до Nova из-за раннего return
+                Class<?> oplusOverScroller = XposedHelpers.findClassIfExists(
+                    "android.widget.OplusOverScroller",
+                    lpparam.classLoader
+                );
+                if (oplusOverScroller != null) {
+                    hookNovaScroller(oplusOverScroller, lpparam.classLoader);
+                }
+
+                Class<?> oplusSpline = XposedHelpers.findClassIfExists(
+                    "android.widget.OplusOverScroller$OplusSplineOverScroller",
+                    lpparam.classLoader
+                );
+                if (oplusSpline != null) {
+                    XposedBridge.hookAllConstructors(oplusSpline, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            lowerFrictionField(param.thisObject, NOVA_FRICTION);
+                        }
+                    });
+                }
+
+                // Сбалансированный импульс для AllAppsRecyclerView (1.42x)
                 Class<?> allAppsRv = XposedHelpers.findClassIfExists(
                     "com.android.launcher3.allapps.AllAppsRecyclerView",
                     lpparam.classLoader
@@ -102,8 +97,12 @@ public class MainHook implements IXposedHookLoadPackage {
                         protected void beforeHookedMethod(MethodHookParam param) {
                             if (param.args != null && param.args.length > 1 && param.args[1] instanceof Integer) {
                                 int vel = (Integer) param.args[1];
-                                if (Math.abs(vel) >= 350) {
-                                    param.args[1] = (int) (vel * 1.15f);
+                                int absVel = Math.abs(vel);
+                                if (absVel >= 350) {
+                                    int sign = vel > 0 ? 1 : -1;
+                                    int boosted = (int) (absVel * 1.42f);
+                                    if (boosted > 10500) boosted = 10500;
+                                    param.args[1] = sign * boosted;
                                 }
                             }
                         }
@@ -190,6 +189,39 @@ public class MainHook implements IXposedHookLoadPackage {
             if (oplusSpline != null) {
                 hookFlingOnly(oplusSpline, 1);
             }
+        } catch (Throwable ignored) {}
+    }
+
+    private void hookNovaScroller(Class<?> clazz, ClassLoader cl) {
+        try {
+            XposedBridge.hookAllConstructors(clazz, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (param.args != null && param.args.length >= 2 && param.args[1] instanceof Interpolator) {
+                        param.args[1] = null;
+                    }
+                }
+
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        XposedHelpers.callMethod(param.thisObject, "setFriction", NOVA_FRICTION);
+                    } catch (Throwable ignored) {}
+                    lowerFrictionField(param.thisObject, NOVA_FRICTION);
+                }
+            });
+
+            XposedHelpers.findAndHookMethod(
+                clazz,
+                "setFriction",
+                float.class,
+                new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        param.args[0] = NOVA_FRICTION;
+                    }
+                }
+            );
         } catch (Throwable ignored) {}
     }
 
