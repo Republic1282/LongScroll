@@ -15,7 +15,8 @@ import java.lang.reflect.Field;
 
 public class MainHook implements IXposedHookLoadPackage {
     private static final float ZENFONE_FRICTION = 0.0009f;
-    private static final float NOVA_FRICTION = 0.00075f;
+    // Меньше трения для Nova (0.00055f), чтобы список дольше катился в конце, как в Telegram
+    private static final float NOVA_FRICTION = 0.00055f;
     private static final int MAX_VELOCITY_THRESHOLD = 6500;
 
     @Override
@@ -31,7 +32,7 @@ public class MainHook implements IXposedHookLoadPackage {
         final boolean isNova = pkg.equals("com.teslacoilsw.launcher");
         final float targetFriction = isNova ? NOVA_FRICTION : ZENFONE_FRICTION;
 
-        // 1. Базовый слой (работает в Telegram, Kate, Ozon, WB, Nova)
+        // 1. Базовый слой
         try {
             XposedHelpers.findAndHookMethod(
                 ViewConfiguration.class,
@@ -41,7 +42,7 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(
                 ViewConfiguration.class,
                 "getScaledMaximumFlingVelocity",
-                XC_MethodReplacement.returnConstant(12000)
+                XC_MethodReplacement.returnConstant(isNova ? 7500 : 12000)
             );
         } catch (Throwable ignored) {}
 
@@ -56,10 +57,10 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         } catch (Throwable ignored) {}
 
-        // 2. ИЗОЛИРОВАННО ТОЛЬКО ДЛЯ NOVA LAUNCHER (по дампу classes.dex)
+        // 2. ИЗОЛИРОВАННО ДЛЯ NOVA LAUNCHER: убираем резкий старт (1.12f вместо 1.55f) и тянем хвост (0.00055f)
         if (isNova) {
-            hookAndroidXFling("com.android.launcher3.allapps.AllAppsRecyclerView", 1, 1.55f, lpparam.classLoader);
-            hookAndroidXFling("androidx.recyclerview.widget.RecyclerView", 1, 1.55f, lpparam.classLoader);
+            hookAndroidXFling("com.android.launcher3.allapps.AllAppsRecyclerView", 1, 1.12f, 7500, lpparam.classLoader);
+            hookAndroidXFling("androidx.recyclerview.widget.RecyclerView", 1, 1.12f, 7500, lpparam.classLoader);
             return;
         }
 
@@ -107,8 +108,8 @@ public class MainHook implements IXposedHookLoadPackage {
 
         // 5. ЮMoney (ru.yoo.money)
         if (pkg.equals("ru.yoo.money")) {
-            hookAndroidXFling("androidx.recyclerview.widget.RecyclerView", 1, 1.55f, lpparam.classLoader);
-            hookAndroidXFling("androidx.core.widget.NestedScrollView", 0, 1.55f, lpparam.classLoader);
+            hookAndroidXFling("androidx.recyclerview.widget.RecyclerView", 1, 1.55f, 10500, lpparam.classLoader);
+            hookAndroidXFling("androidx.core.widget.NestedScrollView", 0, 1.55f, 10500, lpparam.classLoader);
         }
 
         // 6. Фирменные скроллеры OnePlus 12
@@ -131,7 +132,7 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {}
     }
 
-    private void hookAndroidXFling(String className, final int velIndex, final float multiplier, ClassLoader cl) {
+    private void hookAndroidXFling(String className, final int velIndex, final float multiplier, final int maxCap, ClassLoader cl) {
         try {
             Class<?> clazz = XposedHelpers.findClassIfExists(className, cl);
             if (clazz == null) return;
@@ -142,8 +143,8 @@ public class MainHook implements IXposedHookLoadPackage {
                     if (param.args != null && param.args.length > velIndex && param.args[velIndex] instanceof Integer) {
                         int vel = (Integer) param.args[velIndex];
                         int boosted = (int) (vel * multiplier);
-                        if (Math.abs(boosted) > 11500) {
-                            boosted = (vel > 0 ? 1 : -1) * 11500;
+                        if (Math.abs(boosted) > maxCap) {
+                            boosted = (vel > 0 ? 1 : -1) * maxCap;
                         }
                         param.args[velIndex] = boosted;
                     }
