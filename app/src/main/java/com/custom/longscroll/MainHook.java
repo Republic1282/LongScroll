@@ -12,12 +12,10 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 import java.lang.reflect.Field;
-import java.util.HashSet;
-import java.util.Set;
 
 public class MainHook implements IXposedHookLoadPackage {
     private static final float ZENFONE_FRICTION = 0.0009f;
-    private static final float NOVA_FRICTION = 0.00065f;
+    private static final float NOVA_FRICTION = 0.00045f;
     private static final int MAX_VELOCITY_THRESHOLD = 6500;
 
     @Override
@@ -43,11 +41,80 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(
                 ViewConfiguration.class,
                 "getScaledMaximumFlingVelocity",
-                XC_MethodReplacement.returnConstant(isNova ? 8500 : 12000)
+                XC_MethodReplacement.returnConstant(isNova ? 9000 : 12000)
             );
         } catch (Throwable ignored) {}
 
-        hookScrollerClass(OverScroller.class, 3, targetFriction);
+        // 2. ИЗОЛИРОВАННО ДЛЯ NOVA LAUNCHER:
+        // Убираем тормозящий Interpolator из OverScroller, чтобы сработало низкое трение 0.00045f
+        if (isNova) {
+            try {
+                XposedBridge.hookAllConstructors(OverScroller.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (param.args != null && param.args.length >= 2 && param.args[1] instanceof Interpolator) {
+                            param.args[1] = null; // Отключаем кастомный тормоз Nova Launcher
+                        }
+                    }
+
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            ((OverScroller) param.thisObject).setFriction(NOVA_FRICTION);
+                        } catch (Throwable ignored) {}
+                        lowerFrictionField(param.thisObject, NOVA_FRICTION);
+                    }
+                });
+
+                XposedHelpers.findAndHookMethod(
+                    OverScroller.class,
+                    "setFriction",
+                    float.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            param.args[0] = NOVA_FRICTION;
+                        }
+                    }
+                );
+
+                Class<?> splineClass = XposedHelpers.findClassIfExists(
+                    "android.widget.OverScroller$SplineOverScroller",
+                    lpparam.classLoader
+                );
+                if (splineClass != null) {
+                    XposedBridge.hookAllConstructors(splineClass, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            lowerFrictionField(param.thisObject, NOVA_FRICTION);
+                        }
+                    });
+                }
+
+                // Мягкий старт без рывка (1.15x)
+                Class<?> allAppsRv = XposedHelpers.findClassIfExists(
+                    "com.android.launcher3.allapps.AllAppsRecyclerView",
+                    lpparam.classLoader
+                );
+                if (allAppsRv != null) {
+                    XposedBridge.hookAllMethods(allAppsRv, "fling", new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (param.args != null && param.args.length > 1 && param.args[1] instanceof Integer) {
+                                int vel = (Integer) param.args[1];
+                                if (Math.abs(vel) >= 350) {
+                                    param.args[1] = (int) (vel * 1.15f);
+                                }
+                            }
+                        }
+                    });
+                }
+            } catch (Throwable ignored) {}
+            return;
+        }
+
+        // 3. Стандартный слой для всех остальных приложений (Telegram, Kate, Ozon, WB, ЮMoney)
+        hookScrollerClass(OverScroller.class, 3, ZENFONE_FRICTION);
         try {
             Class<?> splineClass = XposedHelpers.findClassIfExists(
                 "android.widget.OverScroller$SplineOverScroller",
@@ -58,15 +125,7 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         } catch (Throwable ignored) {}
 
-        // 2. ИЗОЛИРОВАННО ДЛЯ NOVA LAUNCHER:
-        // Спокойный старт (1.15f) + прямое снижение трения во внутреннем ViewFlinger (как в Telegram)
-        if (isNova) {
-            hookNovaRecyclerView("com.android.launcher3.allapps.AllAppsRecyclerView", lpparam.classLoader);
-            hookNovaRecyclerView("androidx.recyclerview.widget.RecyclerView", lpparam.classLoader);
-            return;
-        }
-
-        // 3. Telegram (org.telegram.ui.Components.Scroller)
+        // 4. Telegram (org.telegram.ui.Components.Scroller)
         try {
             Class<?> tgScroller = XposedHelpers.findClassIfExists(
                 "org.telegram.ui.Components.Scroller",
@@ -83,7 +142,7 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         } catch (Throwable ignored) {}
 
-        // 4. Kate Mobile / Kate FLite (AbsListView)
+        // 5. Kate Mobile / Kate FLite (AbsListView)
         if (pkg.contains("kate")) {
             try {
                 XposedHelpers.findAndHookMethod(
@@ -108,20 +167,20 @@ public class MainHook implements IXposedHookLoadPackage {
             } catch (Throwable ignored) {}
         }
 
-        // 5. ЮMoney (ru.yoo.money)
+        // 6. ЮMoney (ru.yoo.money)
         if (pkg.equals("ru.yoo.money")) {
             hookAndroidXFling("androidx.recyclerview.widget.RecyclerView", 1, 1.55f, 10500, lpparam.classLoader);
             hookAndroidXFling("androidx.core.widget.NestedScrollView", 0, 1.55f, 10500, lpparam.classLoader);
         }
 
-        // 6. Фирменные скроллеры OnePlus 12
+        // 7. Фирменные скроллеры OnePlus 12
         try {
             Class<?> oplusOverScroller = XposedHelpers.findClassIfExists(
                 "android.widget.OplusOverScroller",
                 lpparam.classLoader
             );
             if (oplusOverScroller != null) {
-                hookScrollerClass(oplusOverScroller, 3, targetFriction);
+                hookScrollerClass(oplusOverScroller, 3, ZENFONE_FRICTION);
             }
 
             Class<?> oplusSpline = XposedHelpers.findClassIfExists(
@@ -132,83 +191,6 @@ public class MainHook implements IXposedHookLoadPackage {
                 hookFlingOnly(oplusSpline, 1);
             }
         } catch (Throwable ignored) {}
-    }
-
-    private void hookNovaRecyclerView(String className, ClassLoader cl) {
-        try {
-            Class<?> clazz = XposedHelpers.findClassIfExists(className, cl);
-            if (clazz == null) return;
-
-            XposedBridge.hookAllConstructors(clazz, new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    patchNovaInternalScroller(param.thisObject, new HashSet<>(), 0);
-                }
-            });
-
-            XposedBridge.hookAllMethods(clazz, "fling", new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    // Обновляем трение во внутреннем скроллере перед каждым броском
-                    patchNovaInternalScroller(param.thisObject, new HashSet<>(), 0);
-
-                    if (param.args != null && param.args.length > 1 && param.args[1] instanceof Integer) {
-                        int vel = (Integer) param.args[1];
-                        int absVel = Math.abs(vel);
-                        if (absVel < 350) return;
-
-                        int sign = vel > 0 ? 1 : -1;
-                        // Спокойная скорость как в Telegram (без резкого старта)
-                        int finalVel = (int) (absVel * 1.15f);
-                        if (finalVel > 8500) {
-                            finalVel = 8500;
-                        }
-                        param.args[1] = sign * finalVel;
-                    }
-                }
-            });
-        } catch (Throwable ignored) {}
-    }
-
-    // Находит внутренний OverScroller / SplineOverScroller внутри AllAppsRecyclerView и снижает его трение
-    private void patchNovaInternalScroller(Object obj, Set<Integer> visited, int depth) {
-        if (obj == null || depth > 3) return;
-        int id = System.identityHashCode(obj);
-        if (visited.contains(id)) return;
-        visited.add(id);
-
-        if (obj instanceof OverScroller) {
-            try {
-                ((OverScroller) obj).setFriction(NOVA_FRICTION);
-            } catch (Throwable ignored) {}
-        }
-
-        Class<?> cls = obj.getClass();
-        while (cls != null && cls != Object.class) {
-            for (Field f : cls.getDeclaredFields()) {
-                try {
-                    f.setAccessible(true);
-                    Class<?> type = f.getType();
-                    String name = f.getName().toLowerCase();
-
-                    if (type == float.class && name.contains("friction")) {
-                        float val = f.getFloat(obj);
-                        if (val > NOVA_FRICTION && val <= 0.05f) {
-                            f.setFloat(obj, NOVA_FRICTION);
-                        }
-                    } else if (!type.isPrimitive() && !type.getName().startsWith("android.content")
-                            && !type.getName().startsWith("android.graphics")
-                            && !type.getName().startsWith("java.")) {
-                        Object nested = f.get(obj);
-                        if (nested != null && (nested instanceof OverScroller
-                                || name.contains("flinger") || name.contains("scroller"))) {
-                            patchNovaInternalScroller(nested, visited, depth + 1);
-                        }
-                    }
-                } catch (Throwable ignored) {}
-            }
-            cls = cls.getSuperclass();
-        }
     }
 
     private void hookAndroidXFling(String className, final int velIndex, final float multiplier, final int maxCap, ClassLoader cl) {
