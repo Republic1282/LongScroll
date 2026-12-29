@@ -22,12 +22,14 @@ import java.util.Map;
 import java.util.Set;
 
 public class MainHook implements IXposedHookLoadPackage {
-    // Ещё более низкое трение (0.0012f): список тянется долго и плавно при любом свайпе
-    private static final float DEFAULT_FRICTION = 0.0012f;
-    private static final float DEFAULT_MAX_VEL = 14000f;
+    // Низкое трение (0.0014f): плавный, долгий выкат без резкой остановки
+    private static final float DEFAULT_FRICTION = 0.0014f;
+    // Золотая середина скорости (3600f — близко к v13): при сильном взмахе летит далеко, но не смазывается
+    private static final float DEFAULT_MAX_VEL = 3600f;
 
-    // Для классических списков (Kate Mobile/FLite, Nova Launcher, MT Manager)
-    private static final float CLASSIC_FRICTION = 0.0013f;
+    // Для классических списков (Kate FLite, Nova Launcher, MT Manager)
+    private static final float CLASSIC_FRICTION = 0.0015f;
+    private static final float CLASSIC_MAX_VEL = 3400f;
 
     private static final String CONFIG_PATH = "/data/local/tmp/longscroll.conf";
 
@@ -40,7 +42,7 @@ public class MainHook implements IXposedHookLoadPackage {
         }
 
         float friction = isClassicScrollApp(pkg) ? CLASSIC_FRICTION : DEFAULT_FRICTION;
-        float maxVel = DEFAULT_MAX_VEL;
+        float maxVel = isClassicScrollApp(pkg) ? CLASSIC_MAX_VEL : DEFAULT_MAX_VEL;
 
         Map<String, Float> cfg = loadConfig();
         if (cfg.containsKey("default_friction")) friction = cfg.get("default_friction");
@@ -51,9 +53,7 @@ public class MainHook implements IXposedHookLoadPackage {
         final float finalFriction = friction;
         final float finalMaxVel = maxVel;
 
-        XposedBridge.log("LongScroll v21: загружен в " + pkg + " (friction=" + finalFriction + ")");
-
-        // 1. ViewConfiguration
+        // 1. Стандартный ViewConfiguration
         try {
             XposedHelpers.findAndHookMethod(
                 ViewConfiguration.class,
@@ -67,7 +67,16 @@ public class MainHook implements IXposedHookLoadPackage {
             );
         } catch (Throwable ignored) {}
 
-        // 2. Прямой хук на AbsListView (ListView — основа Kate Mobile / Kate FLite и классических программ)
+        // 2. Фирменный OplusViewConfiguration (перехватывает трение OxygenOS 14 для RecyclerView)
+        try {
+            Class<?> oplusVc = XposedHelpers.findClassIfExists("android.view.OplusViewConfiguration", lpparam.classLoader);
+            if (oplusVc != null) {
+                XposedBridge.hookAllMethods(oplusVc, "getScrollFriction", XC_MethodReplacement.returnConstant(finalFriction));
+                XposedBridge.hookAllMethods(oplusVc, "getScaledMaximumFlingVelocity", XC_MethodReplacement.returnConstant((int) finalMaxVel));
+            }
+        } catch (Throwable ignored) {}
+
+        // 3. AbsListView (Kate FLite и классические списки)
         try {
             XposedHelpers.findAndHookMethod(
                 AbsListView.class,
@@ -94,7 +103,7 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookConstructor(AbsListView.class, Context.class, AttributeSet.class, int.class, listInitHook);
         } catch (Throwable ignored) {}
 
-        // 3. Стандартный OverScroller
+        // 4. OverScroller и SplineOverScroller (ограничиваем пик только в fling, без рывков при ведении пальцем)
         try {
             XposedHelpers.findAndHookMethod(
                 OverScroller.class,
@@ -118,13 +127,33 @@ public class MainHook implements IXposedHookLoadPackage {
             };
             XposedHelpers.findAndHookConstructor(OverScroller.class, Context.class, initHook);
             XposedHelpers.findAndHookConstructor(OverScroller.class, Context.class, Interpolator.class, initHook);
+
+            XposedBridge.hookAllMethods(OverScroller.class, "fling", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    clampIntArg(param.args, 3, (int) finalMaxVel);
+                }
+            });
+
+            Class<?> splineClass = XposedHelpers.findClassIfExists(
+                "android.widget.OverScroller$SplineOverScroller",
+                lpparam.classLoader
+            );
+            if (splineClass != null) {
+                XposedBridge.hookAllMethods(splineClass, "fling", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        clampIntArg(param.args, 1, (int) finalMaxVel);
+                    }
+                });
+            }
         } catch (Throwable ignored) {}
 
-        // 4. Фирменные скроллеры OnePlus
-        hookOplusScrollers(lpparam.classLoader, finalFriction);
+        // 5. Фирменные скроллеры OnePlus
+        hookOplusScrollers(lpparam.classLoader, finalFriction, (int) finalMaxVel);
     }
 
-    private void hookOplusScrollers(ClassLoader classLoader, float friction) {
+    private void hookOplusScrollers(ClassLoader classLoader, float friction, int maxVel) {
         String[] oplusScrollerClasses = {
             "android.widget.OplusSpringOverScroller",
             "android.widget.OplusSpringOverScroller$ReboundOverScroller",
@@ -140,6 +169,8 @@ public class MainHook implements IXposedHookLoadPackage {
             try {
                 Class<?> clazz = XposedHelpers.findClassIfExists(className, classLoader);
                 if (clazz == null) continue;
+
+                final int velIndex = className.contains("SplineOverScroller") ? 1 : 3;
 
                 XposedBridge.hookAllConstructors(clazz, new XC_MethodHook() {
                     @Override
@@ -165,6 +196,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 XposedBridge.hookAllMethods(clazz, "fling", new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
+                        clampIntArg(param.args, velIndex, maxVel);
                         tuneScrollerDeep(param.thisObject, friction, new HashSet<>(), 0);
                     }
                 });
@@ -218,6 +250,18 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
+    private void clampIntArg(Object[] args, int index, int maxVal) {
+        if (args != null && args.length > index && args[index] instanceof Integer) {
+            int vel = (Integer) args[index];
+            int absVel = Math.abs(vel);
+            if (absVel > maxVal) {
+                int sign = vel > 0 ? 1 : -1;
+                int clamped = maxVal + (int) (Math.sqrt(absVel - maxVal) * 10.0);
+                args[index] = sign * clamped;
+            }
+        }
+    }
+
     private boolean isClassicScrollApp(String pkg) {
         return pkg.contains("teslacoilsw.launcher")
             || pkg.contains("lawnchair")
@@ -237,6 +281,7 @@ public class MainHook implements IXposedHookLoadPackage {
         return pkg.contains("camera")
             || pkg.contains("agc")
             || pkg.contains("gcam")
+            || pkg.contains("webview")
             || pkg.contains("sberbank")
             || pkg.contains("gazprombank")
             || pkg.contains("bspb")
