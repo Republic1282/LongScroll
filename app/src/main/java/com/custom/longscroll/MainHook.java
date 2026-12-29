@@ -1,8 +1,10 @@
 package com.custom.longscroll;
 
 import android.content.Context;
+import android.util.AttributeSet;
 import android.view.ViewConfiguration;
 import android.view.animation.Interpolator;
+import android.widget.AbsListView;
 import android.widget.OverScroller;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -20,13 +22,12 @@ import java.util.Map;
 import java.util.Set;
 
 public class MainHook implements IXposedHookLoadPackage {
-    // Низкое трение: на спокойном свайпе список плавно льётся, на сильном — долго и быстро летит
-    private static final float DEFAULT_FRICTION = 0.0014f;
-    // Высокий потолок скорости для QHD+ 120 Гц экрана: не душит сильные взмахи
+    // Ещё более низкое трение (0.0012f): список тянется долго и плавно при любом свайпе
+    private static final float DEFAULT_FRICTION = 0.0012f;
     private static final float DEFAULT_MAX_VEL = 14000f;
 
-    // Для классических списков (Nova Launcher, Kate Mobile, MT Manager) чуть более собранное трение
-    private static final float CLASSIC_FRICTION = 0.0018f;
+    // Для классических списков (Kate Mobile/FLite, Nova Launcher, MT Manager)
+    private static final float CLASSIC_FRICTION = 0.0013f;
 
     private static final String CONFIG_PATH = "/data/local/tmp/longscroll.conf";
 
@@ -41,7 +42,6 @@ public class MainHook implements IXposedHookLoadPackage {
         float friction = isClassicScrollApp(pkg) ? CLASSIC_FRICTION : DEFAULT_FRICTION;
         float maxVel = DEFAULT_MAX_VEL;
 
-        // Читаем переопределения из /data/local/tmp/longscroll.conf (если файл создан)
         Map<String, Float> cfg = loadConfig();
         if (cfg.containsKey("default_friction")) friction = cfg.get("default_friction");
         if (cfg.containsKey("default_max_vel")) maxVel = cfg.get("default_max_vel");
@@ -51,7 +51,9 @@ public class MainHook implements IXposedHookLoadPackage {
         final float finalFriction = friction;
         final float finalMaxVel = maxVel;
 
-        // 1. Задаём низкое трение и полный диапазон скорости в ViewConfiguration
+        XposedBridge.log("LongScroll v21: загружен в " + pkg + " (friction=" + finalFriction + ")");
+
+        // 1. ViewConfiguration
         try {
             XposedHelpers.findAndHookMethod(
                 ViewConfiguration.class,
@@ -65,7 +67,34 @@ public class MainHook implements IXposedHookLoadPackage {
             );
         } catch (Throwable ignored) {}
 
-        // 2. Настраиваем стандартный OverScroller (не режем скорость — сохраняем 100% отклик на силу взмаха!)
+        // 2. Прямой хук на AbsListView (ListView — основа Kate Mobile / Kate FLite и классических программ)
+        try {
+            XposedHelpers.findAndHookMethod(
+                AbsListView.class,
+                "setFriction",
+                float.class,
+                new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        param.args[0] = finalFriction;
+                    }
+                }
+            );
+
+            XC_MethodHook listInitHook = new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        ((AbsListView) param.thisObject).setFriction(finalFriction);
+                    } catch (Throwable ignored) {}
+                }
+            };
+            XposedHelpers.findAndHookConstructor(AbsListView.class, Context.class, listInitHook);
+            XposedHelpers.findAndHookConstructor(AbsListView.class, Context.class, AttributeSet.class, listInitHook);
+            XposedHelpers.findAndHookConstructor(AbsListView.class, Context.class, AttributeSet.class, int.class, listInitHook);
+        } catch (Throwable ignored) {}
+
+        // 3. Стандартный OverScroller
         try {
             XposedHelpers.findAndHookMethod(
                 OverScroller.class,
@@ -91,7 +120,7 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookConstructor(OverScroller.class, Context.class, Interpolator.class, initHook);
         } catch (Throwable ignored) {}
 
-        // 3. Ослабляем вязкое торможение в системных скроллерах OnePlus во ВСЕХ отмеченных приложениях
+        // 4. Фирменные скроллеры OnePlus
         hookOplusScrollers(lpparam.classLoader, finalFriction);
     }
 
