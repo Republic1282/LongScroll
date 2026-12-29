@@ -2,6 +2,7 @@ package com.custom.longscroll;
 
 import android.content.Context;
 import android.util.AttributeSet;
+import android.view.VelocityTracker;
 import android.view.ViewConfiguration;
 import android.view.animation.Interpolator;
 import android.widget.AbsListView;
@@ -22,16 +23,12 @@ import java.util.Map;
 import java.util.Set;
 
 public class MainHook implements IXposedHookLoadPackage {
-    // Базовое трение (0.0012f): долгий, плавный выкат без резкой остановки
     private static final float DEFAULT_FRICTION = 0.0012f;
-    // Комфортный потолок скорости (3800f — близко к удачной v13)
     private static final float DEFAULT_MAX_VEL = 3800f;
 
-    // Для классических списков (Kate FLite, Nova Launcher, MT Manager)
     private static final float CLASSIC_FRICTION = 0.0014f;
     private static final float CLASSIC_MAX_VEL = 3600f;
 
-    // Путь с правильным SELinux-контекстом, доступный всем приложениям
     private static final String CONFIG_PATH = "/data/system/longscroll.conf";
 
     @Override
@@ -55,7 +52,7 @@ public class MainHook implements IXposedHookLoadPackage {
         final float finalFriction = friction;
         final float finalMaxVel = maxVel;
 
-        XposedBridge.log("LongScroll v23: " + pkg + " [friction=" + finalFriction + ", maxVel=" + finalMaxVel + ", cfg=" + fromFile + "]");
+        XposedBridge.log("LongScroll v24: " + pkg + " [friction=" + finalFriction + ", maxVel=" + finalMaxVel + ", cfg=" + fromFile + "]");
 
         // 1. ViewConfiguration
         try {
@@ -71,7 +68,26 @@ public class MainHook implements IXposedHookLoadPackage {
             );
         } catch (Throwable ignored) {}
 
-        // 2. AbsListView (Kate FLite и классические списки)
+        // 2. Главный рабочий хук для RecyclerView и современных списков: computeCurrentVelocity
+        try {
+            XposedHelpers.findAndHookMethod(
+                VelocityTracker.class,
+                "computeCurrentVelocity",
+                int.class,
+                float.class,
+                new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        float currentMax = (Float) param.args[1];
+                        if (currentMax > finalMaxVel) {
+                            param.args[1] = finalMaxVel;
+                        }
+                    }
+                }
+            );
+        } catch (Throwable ignored) {}
+
+        // 3. AbsListView (Kate FLite и классические списки)
         try {
             XposedHelpers.findAndHookMethod(
                 AbsListView.class,
@@ -98,7 +114,7 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookConstructor(AbsListView.class, Context.class, AttributeSet.class, int.class, listInitHook);
         } catch (Throwable ignored) {}
 
-        // 3. OverScroller и SplineOverScroller
+        // 4. OverScroller и SplineOverScroller
         try {
             XposedHelpers.findAndHookMethod(
                 OverScroller.class,
@@ -144,7 +160,7 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         } catch (Throwable ignored) {}
 
-        // 4. Фирменные скроллеры OnePlus
+        // 5. Фирменные скроллеры OnePlus
         hookOplusScrollers(lpparam.classLoader, finalFriction, (int) finalMaxVel);
     }
 
