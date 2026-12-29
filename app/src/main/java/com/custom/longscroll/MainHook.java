@@ -1,9 +1,9 @@
 package com.custom.longscroll;
 
 import android.content.Context;
+import android.view.VelocityTracker;
 import android.view.ViewConfiguration;
 import android.view.animation.Interpolator;
-import android.widget.AbsListView;
 import android.widget.OverScroller;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -11,304 +11,199 @@ import de.robv.android.xposed.XC_MethodReplacement;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
-import java.lang.reflect.Field;
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileReader;
+import java.util.HashMap;
+import java.util.Map;
 
 public class MainHook implements IXposedHookLoadPackage {
-    private static final float ZENFONE_FRICTION = 0.0009f;
-    // Минимальное трение для Nova (0.00035f), чтобы перебить встроенное торможение лаунчера
-    private static final float NOVA_FRICTION = 0.00035f;
-    private static final int MAX_VELOCITY_THRESHOLD = 6500;
+    // Профиль по умолчанию (для современных RecyclerView: Telegram, Ozon, WB, Avito, YouTube)
+    private static final float DEFAULT_FRICTION = 0.0015f;
+    private static final float DEFAULT_MAX_VEL = 2500f;
+
+    // Профиль для классического OverScroller (Nova Launcher, Kate Mobile, MT Manager, 4PDA)
+    private static final float CLASSIC_FRICTION = 0.0018f;
+    private static final float CLASSIC_MAX_VEL = 2200f;
+
+    private static final String CONFIG_PATH = "/data/local/tmp/longscroll.conf";
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         String pkg = lpparam.packageName;
 
-        if (pkg.contains("camera") || pkg.contains("agc")) {
+        // 1. Жёсткий чёрный список: камеры, банки, браузеры и игры (защита от крашей и лишней нагрузки)
+        if (isExcludedPackage(pkg)) {
             return;
         }
 
-        XposedBridge.log("LongScroll: активен в " + pkg);
+        // 2. Определяем базовый профиль под тип приложения
+        float friction = isClassicScrollApp(pkg) ? CLASSIC_FRICTION : DEFAULT_FRICTION;
+        float maxVel = isClassicScrollApp(pkg) ? CLASSIC_MAX_VEL : DEFAULT_MAX_VEL;
 
-        final boolean isNova = pkg.equals("com.teslacoilsw.launcher");
-        final float targetFriction = isNova ? NOVA_FRICTION : ZENFONE_FRICTION;
+        // 3. Проверяем ручные переопределения из /data/local/tmp/longscroll.conf (если файл создан)
+        Map<String, Float> cfg = loadConfig();
+        if (cfg.containsKey("default_friction")) friction = cfg.get("default_friction");
+        if (cfg.containsKey("default_max_vel")) maxVel = cfg.get("default_max_vel");
+        if (cfg.containsKey(pkg + ".friction")) friction = cfg.get(pkg + ".friction");
+        if (cfg.containsKey(pkg + ".max_vel")) maxVel = cfg.get(pkg + ".max_vel");
 
-        // 1. Базовый слой
+        final float finalFriction = friction;
+        final float finalMaxVel = maxVel;
+
+        XposedBridge.log("LongScroll v18: " + pkg + " [friction=" + finalFriction + ", maxVel=" + finalMaxVel + "]");
+
+        // 4. Подменяем ViewConfiguration
         try {
             XposedHelpers.findAndHookMethod(
                 ViewConfiguration.class,
                 "getScrollFriction",
-                XC_MethodReplacement.returnConstant(targetFriction)
+                XC_MethodReplacement.returnConstant(finalFriction)
             );
             XposedHelpers.findAndHookMethod(
                 ViewConfiguration.class,
                 "getScaledMaximumFlingVelocity",
-                XC_MethodReplacement.returnConstant(12000)
+                XC_MethodReplacement.returnConstant((int) finalMaxVel)
             );
         } catch (Throwable ignored) {}
 
-        // 2. ИЗОЛИРОВАННО ДЛЯ NOVA LAUNCHER (включая фирменные скроллеры OnePlus 12)
-        if (isNova) {
-            hookNovaScroller(OverScroller.class, lpparam.classLoader);
-
-            try {
-                Class<?> splineClass = XposedHelpers.findClassIfExists(
-                    "android.widget.OverScroller$SplineOverScroller",
-                    lpparam.classLoader
-                );
-                if (splineClass != null) {
-                    XposedBridge.hookAllConstructors(splineClass, new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            lowerFrictionField(param.thisObject, NOVA_FRICTION);
-                        }
-                    });
-                }
-
-                // Фирменные скроллеры OnePlus, которые в прошлой версии не доходили до Nova из-за раннего return
-                Class<?> oplusOverScroller = XposedHelpers.findClassIfExists(
-                    "android.widget.OplusOverScroller",
-                    lpparam.classLoader
-                );
-                if (oplusOverScroller != null) {
-                    hookNovaScroller(oplusOverScroller, lpparam.classLoader);
-                }
-
-                Class<?> oplusSpline = XposedHelpers.findClassIfExists(
-                    "android.widget.OplusOverScroller$OplusSplineOverScroller",
-                    lpparam.classLoader
-                );
-                if (oplusSpline != null) {
-                    XposedBridge.hookAllConstructors(oplusSpline, new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            lowerFrictionField(param.thisObject, NOVA_FRICTION);
-                        }
-                    });
-                }
-
-                // Сбалансированный импульс для AllAppsRecyclerView (1.42x)
-                Class<?> allAppsRv = XposedHelpers.findClassIfExists(
-                    "com.android.launcher3.allapps.AllAppsRecyclerView",
-                    lpparam.classLoader
-                );
-                if (allAppsRv != null) {
-                    XposedBridge.hookAllMethods(allAppsRv, "fling", new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            if (param.args != null && param.args.length > 1 && param.args[1] instanceof Integer) {
-                                int vel = (Integer) param.args[1];
-                                int absVel = Math.abs(vel);
-                                if (absVel >= 350) {
-                                    int sign = vel > 0 ? 1 : -1;
-                                    int boosted = (int) (absVel * 1.42f);
-                                    if (boosted > 10500) boosted = 10500;
-                                    param.args[1] = sign * boosted;
-                                }
-                            }
-                        }
-                    });
-                }
-            } catch (Throwable ignored) {}
-            return;
-        }
-
-        // 3. Стандартный слой для всех остальных приложений (Telegram, Kate, Ozon, WB, ЮMoney)
-        hookScrollerClass(OverScroller.class, 3, ZENFONE_FRICTION);
+        // 5. Бесшовное ограничение максимальной скорости в computeCurrentVelocity (без рывков!)
         try {
+            XposedHelpers.findAndHookMethod(
+                VelocityTracker.class,
+                "computeCurrentVelocity",
+                int.class,
+                float.class,
+                new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        float currentMax = (Float) param.args[1];
+                        if (currentMax > finalMaxVel) {
+                            param.args[1] = finalMaxVel;
+                        }
+                    }
+                }
+            );
+        } catch (Throwable ignored) {}
+
+        // 6. Настройка OverScroller и внутреннего SplineOverScroller
+        try {
+            XposedHelpers.findAndHookMethod(
+                OverScroller.class,
+                "setFriction",
+                float.class,
+                new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        param.args[0] = finalFriction;
+                    }
+                }
+            );
+
+            XC_MethodHook initHook = new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        ((OverScroller) param.thisObject).setFriction(finalFriction);
+                    } catch (Throwable ignored) {}
+                }
+            };
+            XposedHelpers.findAndHookConstructor(OverScroller.class, Context.class, initHook);
+            XposedHelpers.findAndHookConstructor(OverScroller.class, Context.class, Interpolator.class, initHook);
+
+            XposedBridge.hookAllMethods(OverScroller.class, "fling", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    clampIntArg(param.args, 3, (int) finalMaxVel);
+                }
+            });
+
             Class<?> splineClass = XposedHelpers.findClassIfExists(
                 "android.widget.OverScroller$SplineOverScroller",
                 lpparam.classLoader
             );
             if (splineClass != null) {
-                hookFlingOnly(splineClass, 1);
-            }
-        } catch (Throwable ignored) {}
-
-        // 4. Telegram (org.telegram.ui.Components.Scroller)
-        try {
-            Class<?> tgScroller = XposedHelpers.findClassIfExists(
-                "org.telegram.ui.Components.Scroller",
-                lpparam.classLoader
-            );
-            if (tgScroller != null) {
-                hookScrollerClass(tgScroller, 3, ZENFONE_FRICTION);
-                XposedBridge.hookAllConstructors(tgScroller, new XC_MethodHook() {
+                XposedBridge.hookAllMethods(splineClass, "fling", new XC_MethodHook() {
                     @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        lowerFrictionField(param.thisObject, ZENFONE_FRICTION);
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        clampIntArg(param.args, 1, (int) finalMaxVel);
                     }
                 });
             }
         } catch (Throwable ignored) {}
+    }
 
-        // 5. Kate Mobile / Kate FLite (AbsListView)
-        if (pkg.contains("kate")) {
-            try {
-                XposedHelpers.findAndHookMethod(
-                    AbsListView.class,
-                    "setFriction",
-                    float.class,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            param.args[0] = ZENFONE_FRICTION;
-                        }
-                    }
-                );
-                XposedBridge.hookAllConstructors(AbsListView.class, new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        try {
-                            ((AbsListView) param.thisObject).setFriction(ZENFONE_FRICTION);
-                        } catch (Throwable ignored) {}
-                    }
-                });
-            } catch (Throwable ignored) {}
+    private void clampIntArg(Object[] args, int index, int maxVal) {
+        if (args != null && args.length > index && args[index] instanceof Integer) {
+            int vel = (Integer) args[index];
+            if (Math.abs(vel) > maxVal) {
+                args[index] = (vel > 0 ? 1 : -1) * maxVal;
+            }
         }
+    }
 
-        // 6. ЮMoney (ru.yoo.money)
-        if (pkg.equals("ru.yoo.money")) {
-            hookAndroidXFling("androidx.recyclerview.widget.RecyclerView", 1, 1.55f, 10500, lpparam.classLoader);
-            hookAndroidXFling("androidx.core.widget.NestedScrollView", 0, 1.55f, 10500, lpparam.classLoader);
+    // Приложения на классическом Android SDK (ListView / стандартный OverScroller)
+    private boolean isClassicScrollApp(String pkg) {
+        return pkg.contains("teslacoilsw.launcher")
+            || pkg.contains("lawnchair")
+            || pkg.contains("perm.kate")
+            || pkg.contains("fenrir_kate")
+            || pkg.contains("katextra")
+            || pkg.contains("bin.mt.plus")
+            || pkg.contains("forpda")
+            || pkg.contains("fourpda")
+            || pkg.contains("mixplorer")
+            || pkg.contains("xplore")
+            || pkg.contains("rootexplorer")
+            || pkg.contains("moonreader");
+    }
+
+    // Исключаем камеры, банки, нативные браузеры и игры
+    private boolean isExcludedPackage(String pkg) {
+        return pkg.contains("camera")
+            || pkg.contains("agc")
+            || pkg.contains("gcam")
+            || pkg.contains("sberbank")
+            || pkg.contains("gazprombank")
+            || pkg.contains("bspb")
+            || pkg.contains("yandex.bank")
+            || pkg.contains("sbpay")
+            || pkg.contains("gosuslugi")
+            || pkg.contains("binance")
+            || pkg.contains("chrome")
+            || pkg.contains("yandex.browser")
+            || pkg.contains("brave")
+            || pkg.contains("emmx")
+            || pkg.contains("opera")
+            || pkg.contains("firefox")
+            || pkg.contains("torbrowser")
+            || pkg.contains("ucmobile")
+            || pkg.contains("uc.browser")
+            || pkg.contains("kiwibrowser")
+            || pkg.contains("sbrowser")
+            || pkg.contains("ea.game")
+            || pkg.contains("geometryjump")
+            || pkg.contains("smashhit")
+            || pkg.contains("zeptolab");
+    }
+
+    private Map<String, Float> loadConfig() {
+        Map<String, Float> map = new HashMap<>();
+        File file = new File(CONFIG_PATH);
+        if (!file.exists() || !file.canRead()) {
+            return map;
         }
-
-        // 7. Фирменные скроллеры OnePlus 12
-        try {
-            Class<?> oplusOverScroller = XposedHelpers.findClassIfExists(
-                "android.widget.OplusOverScroller",
-                lpparam.classLoader
-            );
-            if (oplusOverScroller != null) {
-                hookScrollerClass(oplusOverScroller, 3, ZENFONE_FRICTION);
-            }
-
-            Class<?> oplusSpline = XposedHelpers.findClassIfExists(
-                "android.widget.OplusOverScroller$OplusSplineOverScroller",
-                lpparam.classLoader
-            );
-            if (oplusSpline != null) {
-                hookFlingOnly(oplusSpline, 1);
+        try (BufferedReader br = new BufferedReader(new FileReader(file))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                line = line.trim();
+                if (line.isEmpty() || line.startsWith("#") || !line.contains("=")) continue;
+                String[] parts = line.split("=", 2);
+                try {
+                    map.put(parts[0].trim(), Float.parseFloat(parts[1].trim()));
+                } catch (NumberFormatException ignored) {}
             }
         } catch (Throwable ignored) {}
-    }
-
-    private void hookNovaScroller(Class<?> clazz, ClassLoader cl) {
-        try {
-            XposedBridge.hookAllConstructors(clazz, new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    if (param.args != null && param.args.length >= 2 && param.args[1] instanceof Interpolator) {
-                        param.args[1] = null;
-                    }
-                }
-
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    try {
-                        XposedHelpers.callMethod(param.thisObject, "setFriction", NOVA_FRICTION);
-                    } catch (Throwable ignored) {}
-                    lowerFrictionField(param.thisObject, NOVA_FRICTION);
-                }
-            });
-
-            XposedHelpers.findAndHookMethod(
-                clazz,
-                "setFriction",
-                float.class,
-                new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        param.args[0] = NOVA_FRICTION;
-                    }
-                }
-            );
-        } catch (Throwable ignored) {}
-    }
-
-    private void hookAndroidXFling(String className, final int velIndex, final float multiplier, final int maxCap, ClassLoader cl) {
-        try {
-            Class<?> clazz = XposedHelpers.findClassIfExists(className, cl);
-            if (clazz == null) return;
-
-            XposedBridge.hookAllMethods(clazz, "fling", new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    if (param.args != null && param.args.length > velIndex && param.args[velIndex] instanceof Integer) {
-                        int vel = (Integer) param.args[velIndex];
-                        int boosted = (int) (vel * multiplier);
-                        if (Math.abs(boosted) > maxCap) {
-                            boosted = (vel > 0 ? 1 : -1) * maxCap;
-                        }
-                        param.args[velIndex] = boosted;
-                    }
-                }
-            });
-        } catch (Throwable ignored) {}
-    }
-
-    private void hookScrollerClass(Class<?> clazz, final int velIndex, final float friction) {
-        try {
-            XposedHelpers.findAndHookMethod(
-                clazz,
-                "setFriction",
-                float.class,
-                new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        param.args[0] = friction;
-                    }
-                }
-            );
-        } catch (Throwable ignored) {}
-
-        try {
-            XC_MethodHook initHook = new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    try {
-                        XposedHelpers.callMethod(param.thisObject, "setFriction", friction);
-                    } catch (Throwable ignored) {}
-                    lowerFrictionField(param.thisObject, friction);
-                }
-            };
-            XposedHelpers.findAndHookConstructor(clazz, Context.class, initHook);
-            XposedHelpers.findAndHookConstructor(clazz, Context.class, Interpolator.class, initHook);
-        } catch (Throwable ignored) {}
-
-        hookFlingOnly(clazz, velIndex);
-    }
-
-    private void hookFlingOnly(Class<?> clazz, final int velIndex) {
-        try {
-            XposedBridge.hookAllMethods(clazz, "fling", new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    if (param.args != null && param.args.length > velIndex && param.args[velIndex] instanceof Integer) {
-                        int velY = (Integer) param.args[velIndex];
-                        int absVel = Math.abs(velY);
-                        if (absVel > MAX_VELOCITY_THRESHOLD) {
-                            int sign = velY > 0 ? 1 : -1;
-                            int clamped = MAX_VELOCITY_THRESHOLD + (int) (Math.sqrt(absVel - MAX_VELOCITY_THRESHOLD) * 28.0);
-                            param.args[velIndex] = sign * clamped;
-                        }
-                    }
-                }
-            });
-        } catch (Throwable ignored) {}
-    }
-
-    private void lowerFrictionField(Object obj, float friction) {
-        if (obj == null) return;
-        try {
-            for (Field f : obj.getClass().getDeclaredFields()) {
-                if (f.getType() == float.class && f.getName().toLowerCase().contains("friction")) {
-                    f.setAccessible(true);
-                    float current = f.getFloat(obj);
-                    if (current > friction) {
-                        f.setFloat(obj, friction);
-                    }
-                }
-            }
-        } catch (Throwable ignored) {}
+        return map;
     }
 }
